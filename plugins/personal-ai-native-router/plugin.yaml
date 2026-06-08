@@ -1,0 +1,7 @@
+name: personal-ai-native-router
+version: 1.0.0
+description: "Conservative gateway pre-dispatch hook for Jongyun's Personal AI-native capture/status router."
+author: Jongyun Kim
+kind: standalone
+provides_hooks:
+  - pre_gateway_dispatch
