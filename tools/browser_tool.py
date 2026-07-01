@@ -62,7 +62,7 @@ import tempfile
 import threading
 import time
 import requests
-from typing import Dict, Any, Optional, List, Tuple, Union
+from typing import Callable, Dict, Any, Optional, List, Tuple, Union, cast
 from pathlib import Path
 from agent.auxiliary_client import call_llm
 from agent.redact import (
@@ -109,9 +109,12 @@ def _build_browser_env() -> dict:
     return env
 
 try:
-    from tools.website_policy import check_website_access
+    from tools.website_policy import check_website_access as _check_website_access
 except Exception:
-    check_website_access = lambda url: None  # noqa: E731 — fail-open if policy module unavailable
+    def _check_website_access(url: str, config_path: Optional[Path] = None) -> Optional[dict[str, str]]:
+        return None
+
+check_website_access: Callable[..., Optional[dict[str, str]]] = _check_website_access
 
 try:
     from tools.url_safety import (
@@ -120,9 +123,14 @@ try:
         normalize_url_for_request as _normalize_url_for_request,
     )
 except Exception:
-    _is_safe_url = lambda url: False  # noqa: E731 — fail-closed: block all if safety module unavailable
-    _is_always_blocked_url = lambda url: True  # noqa: E731 — fail-closed on the floor too
-    _normalize_url_for_request = lambda url: url  # noqa: E731 — best-effort fallback
+    def _is_safe_url(url: str) -> bool:
+        return False
+
+    def _is_always_blocked_url(url: str) -> bool:
+        return True
+
+    def _normalize_url_for_request(url: str) -> str:
+        return url
 # Browser-provider ABC + registry — PR #25214 moved the per-vendor providers
 # (Browserbase / Browser Use / Firecrawl) out of ``tools/browser_providers/``
 # and into ``plugins/browser/<vendor>/``. The dispatcher consults the
@@ -148,7 +156,8 @@ from tools.tool_backend_helpers import normalize_browser_cloud_provider
 try:
     from tools.browser_camofox import is_camofox_mode as _is_camofox_mode
 except ImportError:
-    _is_camofox_mode = lambda: False  # noqa: E731
+    def _is_camofox_mode() -> bool:
+        return False
 
 logger = logging.getLogger(__name__)
 
@@ -253,7 +262,7 @@ def _sanitize_url_for_logs(value: object) -> str:
     we opt INTO the URL redactors that the global pass leaves off, reusing
     the shared ``redact.py`` helpers rather than a second regex.
     """
-    text = redact_sensitive_text(value)
+    text = redact_sensitive_text(str(value))
     if not text:
         return text
     text = _redact_url_query_params(text)
@@ -553,7 +562,7 @@ def _ensure_cdp_supervisor(task_id: str) -> None:
     if not cdp_url:
         return
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from tools.browser_supervisor import SUPERVISOR_REGISTRY
 
         policy, timeout_s = _get_dialog_policy_config()
         SUPERVISOR_REGISTRY.get_or_start(
@@ -573,7 +582,7 @@ def _ensure_cdp_supervisor(task_id: str) -> None:
 def _stop_cdp_supervisor(task_id: str) -> None:
     """Stop the CDP supervisor for ``task_id`` if one exists. No-op otherwise."""
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from tools.browser_supervisor import SUPERVISOR_REGISTRY
 
         SUPERVISOR_REGISTRY.stop(task_id)
     except Exception as exc:
@@ -1347,8 +1356,9 @@ def _socket_safe_tmpdir() -> str:
 # Both forms flow through the same _active_sessions / _run_browser_command /
 # cleanup_browser code paths — the key is opaque to those internals.
 #
-# Stores: session_name (always), bb_session_id + cdp_url (cloud mode only)
-_active_sessions: Dict[str, Dict[str, str]] = {}  # session_key -> {session_name, ...}
+# Stores: session_name (always), optional bb_session_id/cdp_url, and backend
+# metadata such as local CDP sidecar PID/profile paths.
+_active_sessions: Dict[str, Dict[str, Any]] = {}  # session_key -> {session_name, ...}
 _recording_sessions: set = set()  # session_keys with active recordings
 
 # Tracks the most recent session_key used per task_id. Set by browser_navigate()
@@ -1369,8 +1379,17 @@ _cleanup_done = False
 # Session inactivity timeout (seconds) - cleanup if no activity for this long.
 # config.yaml is authoritative; BROWSER_INACTIVITY_TIMEOUT remains a legacy
 # fallback so old deployments keep working if they have not migrated yet.
-DEFAULT_SESSION_INACTIVITY_TIMEOUT = int(
-    DEFAULT_CONFIG.get("browser", {}).get("inactivity_timeout", 120)
+_DEFAULT_BROWSER_CONFIG = DEFAULT_CONFIG.get("browser", {})
+_DEFAULT_BROWSER_CONFIG_DICT: Dict[str, Any] = (
+    cast(Dict[str, Any], _DEFAULT_BROWSER_CONFIG)
+    if isinstance(_DEFAULT_BROWSER_CONFIG, dict)
+    else {}
+)
+_DEFAULT_INACTIVITY_TIMEOUT_RAW = _DEFAULT_BROWSER_CONFIG_DICT.get("inactivity_timeout", 120)
+DEFAULT_SESSION_INACTIVITY_TIMEOUT = (
+    int(_DEFAULT_INACTIVITY_TIMEOUT_RAW)
+    if isinstance(_DEFAULT_INACTIVITY_TIMEOUT_RAW, (str, int, float))
+    else 120
 )
 
 
@@ -1478,6 +1497,12 @@ def _cleanup_inactive_browser_sessions():
         except Exception as e:
             logger.warning("Error cleaning up inactive session %s: %s", task_id, e)
 
+    if sessions_to_cleanup:
+        try:
+            _reap_orphaned_chromium_processes()
+        except Exception as e:
+            logger.debug("Stray Chromium reap after inactivity cleanup failed: %s", e)
+
 
 def _write_owner_pid(socket_dir: str, session_name: str) -> None:
     """Record the current hermes PID as the owner of a browser socket dir.
@@ -1564,10 +1589,10 @@ def _verify_reapable_browser_daemon(daemon_pid: int, socket_dir: str,
         socket_base_l and socket_base_l in cmdline)
     if not bound:
         try:
-            env_dir = (proc.environ() or {}).get(
-                "AGENT_BROWSER_SOCKET_DIR", "")
-            bound = bool(env_dir) and os.path.normpath(env_dir) == \
-                os.path.normpath(socket_dir)
+            environ = getattr(proc, "environ", None)
+            env = environ() if callable(environ) else {}
+            env_dir = env.get("AGENT_BROWSER_SOCKET_DIR", "") if isinstance(env, dict) else ""
+            bound = bool(env_dir) and os.path.normpath(str(env_dir)) == os.path.normpath(socket_dir)
         except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
             # environ() can be denied even same-user on some platforms.
             # cmdline already failed to bind — fail closed.
@@ -1581,6 +1606,207 @@ def _verify_reapable_browser_daemon(daemon_pid: int, socket_dir: str,
         return False
 
     return True
+
+
+_AGENT_BROWSER_CHROME_PROFILE_PREFIX = "agent-browser-chrome-"
+_MIN_STRAY_CHROMIUM_REAP_AGE_SECONDS = 300
+
+
+def _cmdline_parts(cmdline: object) -> list[str]:
+    """Normalize a psutil cmdline value into a list of string arguments."""
+    if isinstance(cmdline, (list, tuple)):
+        return [str(part) for part in cmdline if part is not None]
+    if isinstance(cmdline, str):
+        return [part for part in cmdline.split() if part]
+    return []
+
+
+def _agent_browser_chrome_profile_from_cmdline(cmdline: object) -> Optional[str]:
+    """Return the agent-browser Chromium profile path from a process cmdline.
+
+    agent-browser launches local Chromium with a temporary profile named
+    ``agent-browser-chrome-<uuid>``.  When the daemon that owns that browser is
+    lost (gateway restart, crash, timeout edge cases), the Chromium tree may be
+    reparented to PID 1 and the socket directory may already be gone, so the
+    daemon reaper above cannot find it.  The profile path is the remaining safe
+    marker tying these processes to Hermes-managed local browser sessions.
+    """
+    for arg in _cmdline_parts(cmdline):
+        if not arg.startswith("--user-data-dir="):
+            continue
+        profile = arg.split("=", 1)[1].strip()
+        if os.path.basename(os.path.normpath(profile)).startswith(
+            _AGENT_BROWSER_CHROME_PROFILE_PREFIX
+        ):
+            return profile
+    return None
+
+
+def _crashpad_handler_pid_from_cmdline(cmdline: object) -> Optional[int]:
+    """Extract ``--crashpad-handler-pid=<pid>`` from a Chromium cmdline."""
+    for arg in _cmdline_parts(cmdline):
+        if not arg.startswith("--crashpad-handler-pid="):
+            continue
+        try:
+            return int(arg.split("=", 1)[1])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _agent_browser_chrome_profile_is_safe(profile: str) -> bool:
+    """Return True only for Hermes/agent-browser temp profiles under tmpdir."""
+    try:
+        profile_path = Path(profile).expanduser().resolve(strict=False)
+        tmp_root = Path(_socket_safe_tmpdir()).expanduser().resolve(strict=False)
+    except OSError:
+        return False
+    if not profile_path.name.startswith(_AGENT_BROWSER_CHROME_PROFILE_PREFIX):
+        return False
+    try:
+        profile_path.relative_to(tmp_root)
+        return True
+    except ValueError:
+        return False
+
+
+def _looks_like_agent_browser_process(info: dict[str, Any]) -> bool:
+    name = str(info.get("name") or "").lower()
+    cmdline = " ".join(_cmdline_parts(info.get("cmdline"))).lower()
+    return "agent-browser" in name or "agent-browser" in cmdline
+
+
+def _looks_like_chrome_crashpad(info: dict[str, Any]) -> bool:
+    name = str(info.get("name") or "").lower()
+    cmdline = " ".join(_cmdline_parts(info.get("cmdline"))).lower()
+    return "crashpad" in name or "chrome_crashpad_handler" in cmdline
+
+
+def _reap_orphaned_chromium_processes(
+    min_age_seconds: Optional[int] = None,
+) -> int:
+    """Reap stray local Chromium processes left after agent-browser exits.
+
+    The normal cleanup path closes an agent-browser session through its socket
+    directory and daemon PID.  In production we also see a second leak shape:
+    the daemon/socket dir is already gone, but the headless Chromium tree keeps
+    running under PID 1 with ``--user-data-dir=/tmp/agent-browser-chrome-*``.
+    Those processes are safe to reap once they are older than the inactivity
+    timeout because that profile naming convention is generated by
+    agent-browser for ephemeral local sessions, not by user Chrome profiles.
+
+    Returns the number of profile groups reaped.
+    """
+    try:
+        import psutil
+    except ImportError:  # psutil is a hard dep; defensive only
+        logger.debug("Skipping stray Chromium reaper: psutil unavailable")
+        return 0
+
+    if min_age_seconds is None:
+        min_age_seconds = max(
+            _MIN_STRAY_CHROMIUM_REAP_AGE_SECONDS,
+            int(BROWSER_SESSION_INACTIVITY_TIMEOUT) * 2,
+        )
+    min_age_seconds = max(0, int(min_age_seconds))
+
+    now = time.time()
+    proc_info_by_pid: dict[int, dict[str, Any]] = {}
+    groups: dict[str, dict[str, Any]] = {}
+
+    for proc in psutil.process_iter(["pid", "ppid", "create_time", "name", "cmdline"]):
+        info = getattr(proc, "info", {}) or {}
+        raw_pid = info.get("pid")
+        if raw_pid is None:
+            continue
+        try:
+            pid = int(raw_pid)
+        except (TypeError, ValueError):
+            continue
+        proc_info_by_pid[pid] = info
+        profile = _agent_browser_chrome_profile_from_cmdline(info.get("cmdline"))
+        if not profile or not _agent_browser_chrome_profile_is_safe(profile):
+            continue
+        group = groups.setdefault(
+            profile,
+            {
+                "pids": set(),
+                "ppids": {},
+                "create_times": [],
+                "crashpad_pids": set(),
+            },
+        )
+        group["pids"].add(pid)
+        try:
+            group["ppids"][pid] = int(info.get("ppid") or 0)
+        except (TypeError, ValueError):
+            group["ppids"][pid] = 0
+        try:
+            group["create_times"].append(float(info.get("create_time") or now))
+        except (TypeError, ValueError):
+            group["create_times"].append(now)
+        crashpad_pid = _crashpad_handler_pid_from_cmdline(info.get("cmdline"))
+        if crashpad_pid is not None:
+            group["crashpad_pids"].add(crashpad_pid)
+
+    if not groups:
+        return 0
+
+    from tools.process_registry import ProcessRegistry
+
+    reaped_profiles = 0
+    for profile, group in groups.items():
+        create_times = group.get("create_times") or [now]
+        youngest_age = now - max(create_times)
+        if youngest_age < min_age_seconds:
+            continue
+
+        pids: set[int] = set(group["pids"])
+        ppids: dict[int, int] = dict(group["ppids"])
+        root_pids = sorted(pid for pid in pids if ppids.get(pid) not in pids)
+        if any(
+            _looks_like_agent_browser_process(proc_info_by_pid.get(ppids.get(pid, 0), {}))
+            for pid in root_pids
+        ):
+            logger.debug(
+                "Skipping Chromium profile %s: root browser still has a live "
+                "agent-browser parent",
+                profile,
+            )
+            continue
+        terminated: set[int] = set()
+        for pid in root_pids:
+            try:
+                ProcessRegistry._terminate_host_pid(pid)
+                terminated.add(pid)
+            except (ProcessLookupError, PermissionError, OSError) as exc:
+                logger.debug("Could not terminate stray Chromium pid %s: %s", pid, exc)
+
+        # Crashpad handlers are often reparented to PID 1 and do not include the
+        # profile path in their own cmdline.  Kill only when the referenced PID
+        # still looks like a Chrome crashpad handler to avoid recycled-PID DoS.
+        for pid in sorted(set(group["crashpad_pids"]) - terminated):
+            info = proc_info_by_pid.get(pid) or {}
+            if not _looks_like_chrome_crashpad(info):
+                continue
+            try:
+                ProcessRegistry._terminate_host_pid(pid)
+            except (ProcessLookupError, PermissionError, OSError) as exc:
+                logger.debug("Could not terminate stray crashpad pid %s: %s", pid, exc)
+
+        try:
+            shutil.rmtree(profile, ignore_errors=True)
+        except OSError as exc:
+            logger.debug("Could not remove stray Chromium profile %s: %s", profile, exc)
+        reaped_profiles += 1
+        logger.info(
+            "Reaped stray Chromium profile %s (pids=%s, youngest_age=%ss)",
+            profile,
+            sorted(pids),
+            int(youngest_age),
+        )
+
+    return reaped_profiles
 
 
 def _reap_orphaned_browser_sessions():
@@ -1607,6 +1833,11 @@ def _reap_orphaned_browser_sessions():
     Safe to call from any context — atexit, cleanup thread, or on demand.
     """
     import glob
+
+    try:
+        _reap_orphaned_chromium_processes()
+    except Exception as exc:
+        logger.debug("Stray Chromium reap failed: %s", exc)
 
     tmpdir = _socket_safe_tmpdir()
     pattern = os.path.join(tmpdir, "agent-browser-h_*")
@@ -1773,7 +2004,7 @@ atexit.register(_stop_browser_cleanup_thread)
 # Tool Schemas
 # ============================================================================
 
-BROWSER_TOOL_SCHEMAS = [
+BROWSER_TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "name": "browser_navigate",
         "description": "Navigate to a URL in the browser. Initializes the session and loads the page. Must be called before other browser tools. For simple information retrieval, prefer web_search or web_extract (faster, cheaper). For plain-text endpoints — URLs ending in .md, .txt, .json, .yaml, .yml, .csv, .xml, raw.githubusercontent.com, or any documented API endpoint — prefer curl via the terminal tool or web_extract; the browser stack is overkill and much slower for these. Use browser tools when you need to interact with a page (click, fill forms, dynamic content). Returns a compact page snapshot with interactive elements and ref IDs — no need to call browser_snapshot separately after navigating.",
@@ -1927,20 +2158,211 @@ BROWSER_TOOL_SCHEMAS = [
 # Utility Functions
 # ============================================================================
 
-def _create_local_session(task_id: str) -> Dict[str, str]:
+
+def _split_browser_extra_args(raw: str) -> list[str]:
+    """Parse AGENT_BROWSER_ARGS / AGENT_BROWSER_CHROME_FLAGS.
+
+    Historical docs used comma-separated flags while some operators naturally
+    set space-separated flags.  We support both for the local CDP sidecar.
+    """
+    if not raw:
+        return []
+    return [part for part in re.split(r"[\s,]+", raw.strip()) if part]
+
+
+def _is_snap_chromium_executable(path: str | None) -> bool:
+    """Return True when ``path`` points at Ubuntu's snap Chromium wrapper/build."""
+    if not path:
+        return False
+    candidate = shutil.which(path) or path
+    normalized = os.path.realpath(candidate)
+    return (
+        candidate == "/snap/bin/chromium"
+        or "/snap/chromium/" in normalized
+        or normalized.startswith("/snap/bin/chromium")
+    )
+
+
+def _configured_chromium_executable() -> Optional[str]:
+    """Return the Chrome/Chromium executable agent-browser would likely use."""
+    explicit = os.environ.get("AGENT_BROWSER_EXECUTABLE_PATH", "").strip()
+    if explicit:
+        return shutil.which(explicit) or explicit
+    for name in ("google-chrome", "chromium", "chromium-browser", "chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _should_use_local_cdp_sidecar() -> bool:
+    """Use a Hermes-launched CDP Chrome sidecar for snap Chromium.
+
+    Ubuntu's snap Chromium can expose CDP correctly when launched directly, but
+    agent-browser's built-in local launcher can hang waiting for the browser to
+    attach.  On ARM64 systems where Chrome-for-Testing is unavailable and the
+    distro Chromium is a snap stub, launching Chrome ourselves and connecting
+    agent-browser via ``--cdp`` avoids repeated timed-out launches and orphaned
+    Chromium trees.
+    """
+    if os.name == "nt" or _get_browser_engine() != "auto":
+        return False
+    return _is_snap_chromium_executable(_configured_chromium_executable())
+
+
+def _reserve_local_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_for_cdp_websocket(port: int, timeout: float = 20.0) -> str:
+    deadline = time.monotonic() + timeout
+    version_url = f"http://127.0.0.1:{port}/json/version"
+    last_error = ""
+    while time.monotonic() < deadline:
+        try:
+            response = requests.get(version_url, timeout=1)
+            response.raise_for_status()
+            ws_url = str(response.json().get("webSocketDebuggerUrl") or "").strip()
+            if ws_url:
+                return ws_url
+        except Exception as exc:
+            last_error = str(exc)
+        time.sleep(0.25)
+    raise RuntimeError(
+        f"Timed out waiting for Chromium CDP on {version_url}: {last_error}"
+    )
+
+
+def _launch_local_cdp_sidecar(session_name: str) -> dict[str, Any]:
+    """Launch local Chromium directly and return per-session CDP metadata."""
+    import uuid
+
+    executable = _configured_chromium_executable()
+    if not executable:
+        raise FileNotFoundError("No Chrome/Chromium executable found for CDP sidecar")
+
+    profile_dir = os.path.join(
+        _socket_safe_tmpdir(),
+        f"{_AGENT_BROWSER_CHROME_PROFILE_PREFIX}{uuid.uuid4()}",
+    )
+    os.makedirs(profile_dir, mode=0o700, exist_ok=True)
+    port = _reserve_local_port()
+    log_path = os.path.join(profile_dir, "chrome-stderr.log")
+
+    browser_env = _build_browser_env()
+    browser_env["PATH"] = _merge_browser_path(browser_env.get("PATH", ""))
+
+    extra_raw = (
+        browser_env.get("AGENT_BROWSER_ARGS")
+        or browser_env.get("AGENT_BROWSER_CHROME_FLAGS")
+        or ""
+    )
+    extra_args = _split_browser_extra_args(extra_raw)
+    if _needs_chromium_sandbox_bypass() and "--no-sandbox" not in extra_args:
+        extra_args.append("--no-sandbox")
+    if "--disable-dev-shm-usage" not in extra_args:
+        extra_args.append("--disable-dev-shm-usage")
+
+    cmd = [
+        executable,
+        "--headless=new",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-default-apps",
+        "--disable-sync",
+        "--remote-debugging-address=127.0.0.1",
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={profile_dir}",
+    ] + extra_args + ["about:blank"]
+
+    log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=log_fd,
+            env=browser_env,
+            start_new_session=(os.name != "nt"),
+        )
+    finally:
+        os.close(log_fd)
+
+    try:
+        cdp_url = _wait_for_cdp_websocket(port)
+    except Exception:
+        try:
+            from tools.process_registry import ProcessRegistry
+            ProcessRegistry._terminate_host_pid(proc.pid)
+        finally:
+            shutil.rmtree(profile_dir, ignore_errors=True)
+        raise
+
+    return {
+        "cdp_url": cdp_url,
+        "local_cdp_pid": proc.pid,
+        "local_cdp_profile_dir": profile_dir,
+        "local_cdp_port": port,
+        "local_cdp_log_path": log_path,
+        "features": {"local": True, "snap_cdp_sidecar": True},
+    }
+
+
+def _cleanup_local_cdp_sidecar_session(
+    session_info: dict[str, Any],
+    *,
+    task_id: str = "",
+) -> None:
+    """Terminate a Hermes-launched Chromium CDP sidecar and remove its profile."""
+    local_cdp_pid = session_info.get("local_cdp_pid")
+    if local_cdp_pid:
+        try:
+            from tools.process_registry import ProcessRegistry
+            ProcessRegistry._terminate_host_pid(int(local_cdp_pid))
+            logger.debug("Killed local CDP sidecar pid %s for %s", local_cdp_pid, task_id)
+        except (ProcessLookupError, ValueError, TypeError, PermissionError, OSError):
+            logger.debug("Could not kill local CDP sidecar pid for %s", task_id)
+    local_profile = str(session_info.get("local_cdp_profile_dir") or "")
+    if local_profile and _agent_browser_chrome_profile_is_safe(local_profile):
+        shutil.rmtree(local_profile, ignore_errors=True)
+
+
+def _create_local_session(task_id: str) -> Dict[str, Any]:
     import uuid
     session_name = f"h_{uuid.uuid4().hex[:10]}"
     logger.info("Created local browser session %s for task %s",
                 session_name, task_id)
-    return {
+    session: Dict[str, Any] = {
         "session_name": session_name,
         "bb_session_id": None,
         "cdp_url": None,
         "features": {"local": True},
     }
+    if _should_use_local_cdp_sidecar():
+        try:
+            session.update(_launch_local_cdp_sidecar(session_name))
+            logger.info(
+                "Created snap Chromium CDP sidecar for session %s on port %s",
+                session_name,
+                session.get("local_cdp_port"),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not launch snap Chromium CDP sidecar for %s; falling "
+                "back to agent-browser local launcher: %s",
+                session_name,
+                exc,
+            )
+    return session
 
 
-def _create_cdp_session(task_id: str, cdp_url: str) -> Dict[str, str]:
+def _create_cdp_session(task_id: str, cdp_url: str) -> Dict[str, Any]:
     """Create a session that connects to a user-supplied CDP endpoint."""
     import uuid
     session_name = f"cdp_{uuid.uuid4().hex[:10]}"
@@ -1954,7 +2376,7 @@ def _create_cdp_session(task_id: str, cdp_url: str) -> Dict[str, str]:
     }
 
 
-def _get_session_info(task_id: Optional[str] = None) -> Dict[str, str]:
+def _get_session_info(task_id: Optional[str] = None) -> Dict[str, Any]:
     """
     Get or create session info for the given session key.
 
@@ -2035,13 +2457,19 @@ def _get_session_info(task_id: Optional[str] = None) -> Dict[str, str]:
                     session_info["fallback_reason"] = str(e)
                     session_info["fallback_provider"] = provider_name
 
+    existing_session = None
     with _cleanup_lock:
         # Double-check: another thread may have created a session while we
         # were doing the network call. Use the existing one to avoid leaking
-        # orphan cloud sessions.
-        if task_id in _active_sessions:
-            return _active_sessions[task_id]
-        _active_sessions[task_id] = session_info
+        # duplicate local CDP sidecars (or other orphan sessions).
+        existing_session = _active_sessions.get(task_id)
+        if existing_session is None:
+            _active_sessions[task_id] = session_info
+
+    if existing_session is not None:
+        if isinstance(session_info, dict):
+            _cleanup_local_cdp_sidecar_session(session_info, task_id=task_id)
+        return existing_session
 
     # Lazy-start the CDP supervisor now that the session exists (if the
     # backend surfaces a CDP URL via override or session_info["cdp_url"]).
@@ -2211,7 +2639,7 @@ def _extract_screenshot_path_from_text(text: str) -> Optional[str]:
 def _run_browser_command(
     task_id: str,
     command: str,
-    args: List[str] = None,
+    args: Optional[List[str]] = None,
     timeout: Optional[int] = None,
     _engine_override: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -2572,16 +3000,22 @@ def _extract_relevant_content(
     extraction_prompt = redact_sensitive_text(extraction_prompt)
 
     try:
-        call_kwargs = {
-            "task": "web_extract",
-            "messages": [{"role": "user", "content": extraction_prompt}],
-            "max_tokens": 4000,
-            "temperature": 0.1,
-        }
         model = _get_extraction_model()
         if model:
-            call_kwargs["model"] = model
-        response = call_llm(**call_kwargs)
+            response = call_llm(
+                task="web_extract",
+                messages=[{"role": "user", "content": extraction_prompt}],
+                max_tokens=4000,
+                temperature=0.1,
+                model=model,
+            )
+        else:
+            response = call_llm(
+                task="web_extract",
+                messages=[{"role": "user", "content": extraction_prompt}],
+                max_tokens=4000,
+                temperature=0.1,
+            )
         extracted = (response.choices[0].message.content or "").strip() or _truncate_snapshot(snapshot_text)
         # Redact any secrets the auxiliary LLM may have echoed back.
         return redact_sensitive_text(extracted)
@@ -2919,7 +3353,7 @@ def browser_snapshot(
         # supervisor is attached to this task. No-op otherwise. See
         # website/docs/developer-guide/browser-supervisor.md.
         try:
-            from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+            from tools.browser_supervisor import SUPERVISOR_REGISTRY
             _supervisor = SUPERVISOR_REGISTRY.get(effective_task_id)
             if _supervisor is not None:
                 _sv_snap = _supervisor.snapshot()
@@ -3056,7 +3490,7 @@ def browser_scroll(direction: str, task_id: Optional[str] = None) -> str:
         from tools.browser_camofox import camofox_scroll
         # Camofox REST API doesn't support pixel args; use repeated calls
         _SCROLL_REPEATS = 5
-        result = None
+        result = json.dumps({"success": False, "error": "Camofox scroll did not run"})
         for _ in range(_SCROLL_REPEATS):
             result = camofox_scroll(direction, task_id)
         return result
@@ -3310,7 +3744,7 @@ def _browser_eval(expression: str, task_id: Optional[str] = None) -> str:
     # subprocess path on any error so behaviour is unchanged when no
     # supervisor is running (e.g. plain agent-browser without a CDP backend).
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from tools.browser_supervisor import SUPERVISOR_REGISTRY
         supervisor = SUPERVISOR_REGISTRY.get(effective_task_id)
         if supervisor is not None:
             sup_result = supervisor.evaluate_runtime(expression)
@@ -3740,8 +4174,11 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
             }
             return json.dumps(_copy_fallback_warning(error_response, result), ensure_ascii=False)
 
-        actual_screenshot_path = result.get("data", {}).get("path")
-        if actual_screenshot_path:
+        result_data = result.get("data")
+        if not isinstance(result_data, dict):
+            result_data = {}
+        actual_screenshot_path = result_data.get("path")
+        if isinstance(actual_screenshot_path, str) and actual_screenshot_path:
             screenshot_path = Path(actual_screenshot_path)
 
         # Check if screenshot file was created
@@ -3773,18 +4210,19 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
         )
 
         if _should_use_native_vision_fast_path():
-            native_result = _build_native_vision_tool_result(
+            native_result = cast(Dict[str, Any], _build_native_vision_tool_result(
                 image_url=str(screenshot_path),
                 question=question,
                 image_data_url=data_url,
                 image_size_bytes=len(_screenshot_bytes),
-            )
-            meta = native_result.setdefault("meta", {})
+            ))
+            meta = cast(Dict[str, Any], native_result.setdefault("meta", {}))
             meta["screenshot_path"] = str(screenshot_path)
             if _lp_fallback_warning:
                 meta["fallback_warning"] = _lp_fallback_warning
-            if annotate and result.get("data", {}).get("annotations"):
-                meta["annotations"] = result["data"]["annotations"]
+            annotations = result_data.get("annotations")
+            if annotate and annotations:
+                meta["annotations"] = annotations
             native_result["text_summary"] = (
                 f"{native_result.get('text_summary', '')} "
                 f"Screenshot path: {screenshot_path}"
@@ -3823,14 +4261,16 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
         except Exception:
             pass
 
-        call_kwargs = {
+        vision_image_url: Dict[str, str] = {"url": data_url}
+        vision_image: Dict[str, Any] = {"type": "image_url", "image_url": vision_image_url}
+        call_kwargs: Dict[str, Any] = {
             "task": "vision",
             "messages": [
                 {
                     "role": "user",
                     "content": [
                         {"type": "text", "text": vision_prompt},
-                        {"type": "image_url", "image_url": {"url": data_url}},
+                        vision_image,
                     ],
                 }
             ],
@@ -3842,7 +4282,7 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
             call_kwargs["model"] = vision_model
         # Try full-size screenshot; on size-related rejection, downscale and retry.
         try:
-            response = call_llm(**call_kwargs)
+            response = call_llm(**cast(Any, call_kwargs))
         except Exception as _api_err:
             from tools.vision_tools import (
                 _is_image_size_error, _resize_image_for_vision, _RESIZE_TARGET_BYTES,
@@ -3857,8 +4297,8 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
                 )
                 data_url = _resize_image_for_vision(
                     screenshot_path, mime_type="image/png")
-                call_kwargs["messages"][0]["content"][1]["image_url"]["url"] = data_url
-                response = call_llm(**call_kwargs)
+                vision_image_url["url"] = data_url
+                response = call_llm(**cast(Any, call_kwargs))
             else:
                 raise
 
@@ -3866,15 +4306,16 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
         # Redact secrets the vision LLM may have read from the screenshot.
         from agent.redact import redact_sensitive_text
         analysis = redact_sensitive_text(analysis)
-        response_data = {
+        response_data: Dict[str, Any] = {
             "success": True,
             "analysis": analysis or "Vision analysis returned no content.",
             "screenshot_path": str(screenshot_path),
         }
         _copy_fallback_warning(response_data, result)
         # Include annotation data if annotated screenshot was taken
-        if annotate and result.get("data", {}).get("annotations"):
-            response_data["annotations"] = result["data"]["annotations"]
+        annotations = result_data.get("annotations")
+        if annotate and annotations:
+            response_data["annotations"] = annotations
         return json.dumps(response_data, ensure_ascii=False)
 
     except Exception as e:
@@ -4033,6 +4474,11 @@ def _cleanup_single_browser_session(task_id: str) -> None:
                 except Exception as e:
                     logger.warning("Could not close cloud browser session: %s", e)
 
+        # Local snap-CDP sidecar: agent-browser connects via --cdp and has no
+        # daemon PID to reap, so terminate the Chromium process we launched
+        # ourselves and remove its ephemeral profile.
+        _cleanup_local_cdp_sidecar_session(session_info, task_id=task_id)
+
         # Kill the daemon process and clean up socket directory
         session_name = session_info.get("session_name", "")
         if session_name:
@@ -4068,7 +4514,7 @@ def cleanup_all_browsers() -> None:
 
     # Tear down CDP supervisors for all tasks so background threads exit.
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from tools.browser_supervisor import SUPERVISOR_REGISTRY
         SUPERVISOR_REGISTRY.stop_all()
     except Exception:
         pass

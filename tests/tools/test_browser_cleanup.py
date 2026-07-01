@@ -121,6 +121,56 @@ class TestBrowserCleanup:
         mock_soft.assert_called_once_with("task-1")
         mock_close.assert_called_once_with("task-1")
 
+    def test_cleanup_local_cdp_sidecar_terminates_chromium_and_profile(self, tmp_path):
+        browser_tool = self.browser_tool
+        profile = tmp_path / "agent-browser-chrome-sidecar"
+        profile.mkdir()
+        browser_tool._active_sessions["task-cdp"] = {
+            "session_name": "sess-cdp",
+            "bb_session_id": None,
+            "cdp_url": "ws://127.0.0.1:9222/devtools/browser/abc",
+            "local_cdp_pid": 12345,
+            "local_cdp_profile_dir": str(profile),
+        }
+        browser_tool._session_last_activity["task-cdp"] = 123.0
+        terminated = []
+
+        with (
+            patch("tools.browser_tool._socket_safe_tmpdir", return_value=str(tmp_path)),
+            patch("tools.browser_tool._maybe_stop_recording"),
+            patch("tools.browser_tool._run_browser_command", return_value={"success": True}),
+            patch("tools.browser_tool.os.path.exists", return_value=False),
+            patch(
+                "tools.process_registry.ProcessRegistry._terminate_host_pid",
+                side_effect=lambda pid: terminated.append(pid),
+            ),
+        ):
+            browser_tool.cleanup_browser("task-cdp")
+
+        assert 12345 in terminated
+        assert not profile.exists()
+        assert "task-cdp" not in browser_tool._active_sessions
+
+    def test_create_local_session_uses_snap_cdp_sidecar_when_needed(self, monkeypatch):
+        browser_tool = self.browser_tool
+        monkeypatch.setattr(browser_tool, "_should_use_local_cdp_sidecar", lambda: True)
+        monkeypatch.setattr(
+            browser_tool,
+            "_launch_local_cdp_sidecar",
+            lambda session_name: {
+                "cdp_url": "ws://127.0.0.1:9222/devtools/browser/abc",
+                "local_cdp_pid": 12345,
+                "features": {"local": True, "snap_cdp_sidecar": True},
+            },
+        )
+
+        session = browser_tool._create_local_session("task-cdp")
+
+        assert session["session_name"].startswith("h_")
+        assert session["cdp_url"].startswith("ws://127.0.0.1")
+        assert session["local_cdp_pid"] == 12345
+        assert session["features"]["snap_cdp_sidecar"] is True
+
     def test_emergency_cleanup_clears_all_tracking_state(self):
         browser_tool = self.browser_tool
         browser_tool._cleanup_done = False

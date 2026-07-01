@@ -512,6 +512,146 @@ class TestReaperIdentityGuard:
         assert d.exists(), "socket dir retained for a later sweep"
 
 
+class TestStrayChromiumReaper:
+    """Tests for reaping Chromium trees whose agent-browser daemon is gone."""
+
+    class _FakeProc:
+        def __init__(self, **info):
+            self.info = info
+
+    def test_extracts_agent_browser_chrome_profile_from_cmdline(self):
+        from tools.browser_tool import _agent_browser_chrome_profile_from_cmdline
+
+        profile = "/tmp/agent-browser-chrome-abc123"
+        assert (
+            _agent_browser_chrome_profile_from_cmdline(
+                ["chrome", f"--user-data-dir={profile}"]
+            )
+            == profile
+        )
+        assert _agent_browser_chrome_profile_from_cmdline(
+            ["chrome", "--user-data-dir=/tmp/user-chrome"]
+        ) is None
+
+    def test_safe_profile_must_live_under_socket_tmpdir(self, fake_tmpdir):
+        from tools.browser_tool import _agent_browser_chrome_profile_is_safe
+
+        safe = fake_tmpdir / "agent-browser-chrome-safe"
+        unsafe = fake_tmpdir.parent / "agent-browser-chrome-unsafe"
+        safe.mkdir()
+        unsafe.mkdir()
+
+        assert _agent_browser_chrome_profile_is_safe(str(safe)) is True
+        assert _agent_browser_chrome_profile_is_safe(str(unsafe)) is False
+
+    def test_reaps_old_orphaned_chromium_profile(self, fake_tmpdir, monkeypatch):
+        import tools.browser_tool as bt
+
+        profile = fake_tmpdir / "agent-browser-chrome-old"
+        profile.mkdir()
+        procs = [
+            self._FakeProc(
+                pid=100,
+                ppid=1,
+                create_time=1000,
+                name="chrome",
+                cmdline=[
+                    "chrome",
+                    f"--user-data-dir={profile}",
+                    "--crashpad-handler-pid=99",
+                ],
+            ),
+            self._FakeProc(
+                pid=101,
+                ppid=100,
+                create_time=1001,
+                name="chrome",
+                cmdline=["chrome", "--type=renderer", f"--user-data-dir={profile}"],
+            ),
+            self._FakeProc(
+                pid=99,
+                ppid=1,
+                create_time=1000,
+                name="chrome_crashpad_handler",
+                cmdline=["chrome_crashpad_handler"],
+            ),
+        ]
+        terminated = []
+
+        monkeypatch.setattr(bt.time, "time", lambda: 2000)
+        with patch("psutil.process_iter", return_value=procs), \
+             patch(
+                 "tools.process_registry.ProcessRegistry._terminate_host_pid",
+                 side_effect=lambda pid: terminated.append(pid),
+             ):
+            assert bt._reap_orphaned_chromium_processes(min_age_seconds=300) == 1
+
+        assert 100 in terminated
+        assert 99 in terminated
+        assert not profile.exists()
+
+    def test_recent_chromium_profile_is_left_alone(self, fake_tmpdir, monkeypatch):
+        import tools.browser_tool as bt
+
+        profile = fake_tmpdir / "agent-browser-chrome-new"
+        profile.mkdir()
+        procs = [
+            self._FakeProc(
+                pid=100,
+                ppid=1,
+                create_time=1990,
+                name="chrome",
+                cmdline=["chrome", f"--user-data-dir={profile}"],
+            )
+        ]
+        terminated = []
+
+        monkeypatch.setattr(bt.time, "time", lambda: 2000)
+        with patch("psutil.process_iter", return_value=procs), \
+             patch(
+                 "tools.process_registry.ProcessRegistry._terminate_host_pid",
+                 side_effect=lambda pid: terminated.append(pid),
+             ):
+            assert bt._reap_orphaned_chromium_processes(min_age_seconds=300) == 0
+
+        assert terminated == []
+        assert profile.exists()
+
+    def test_live_agent_browser_parent_is_not_reaped(self, fake_tmpdir, monkeypatch):
+        import tools.browser_tool as bt
+
+        profile = fake_tmpdir / "agent-browser-chrome-live"
+        profile.mkdir()
+        procs = [
+            self._FakeProc(
+                pid=42,
+                ppid=1,
+                create_time=900,
+                name="agent-browser-linux-x64",
+                cmdline=["agent-browser", "daemon"],
+            ),
+            self._FakeProc(
+                pid=100,
+                ppid=42,
+                create_time=1000,
+                name="chrome",
+                cmdline=["chrome", f"--user-data-dir={profile}"],
+            ),
+        ]
+        terminated = []
+
+        monkeypatch.setattr(bt.time, "time", lambda: 2000)
+        with patch("psutil.process_iter", return_value=procs), \
+             patch(
+                 "tools.process_registry.ProcessRegistry._terminate_host_pid",
+                 side_effect=lambda pid: terminated.append(pid),
+             ):
+            assert bt._reap_orphaned_chromium_processes(min_age_seconds=300) == 0
+
+        assert terminated == []
+        assert profile.exists()
+
+
 class TestEmergencyCleanupRunsReaper:
     """Verify atexit-registered cleanup sweeps orphans even without an active session."""
 
