@@ -101,6 +101,19 @@ from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
+
+def _mcp_discovery_disabled_by_env() -> bool:
+    """Return True when this process should not start configured MCP servers.
+
+    This is intentionally process-scoped rather than a config.yaml switch: a
+    gateway service may need to avoid long-lived stdio MCP children while the
+    same profile still keeps MCP available for CLI sessions. Truthy values are
+    the common shell forms used across Hermes operational env flags.
+    """
+    value = str(os.getenv("HERMES_DISABLE_MCP_DISCOVERY") or "").strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
 # Upper bound for the OSV malware preflight during stdio MCP startup. The
 # check makes a blocking urllib HTTPS call whose own timeout can fail to
 # interrupt a stalled SSL handshake, which froze the asyncio event loop and
@@ -4309,6 +4322,10 @@ def discover_mcp_tools() -> List[str]:
     Returns:
         List of all registered MCP tool names.
     """
+    if _mcp_discovery_disabled_by_env():
+        logger.info("MCP tool discovery disabled by HERMES_DISABLE_MCP_DISCOVERY")
+        return []
+
     if not _MCP_AVAILABLE:
         logger.debug("MCP SDK not available -- skipping MCP tool discovery")
         return []
