@@ -1357,6 +1357,9 @@ DEFAULT_CONFIG = {
                                       # exact route is affected — gpt-5.5 on OpenAI's
                                       # direct API, OpenRouter, and Copilot keep the
                                       # global threshold regardless.
+        "codex_gpt55_autoraise_notice": True,  # When False, keep the Codex gpt-5.5 85%
+                                      # autoraise behavior but suppress the one-time
+                                      # CLI/gateway notice about that adjustment.
         "in_place": True,             # When True, compaction rewrites the message
                                       # list and rebuilds the system prompt WITHOUT
                                       # rotating the session id — the conversation
