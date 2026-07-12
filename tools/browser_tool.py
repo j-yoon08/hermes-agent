@@ -62,14 +62,10 @@ import tempfile
 import threading
 import time
 import requests
-from typing import Callable, Dict, Any, Optional, List, Tuple, Union, cast
+from typing import Dict, Any, Optional, List, Tuple, Union
 from pathlib import Path
 from agent.auxiliary_client import call_llm
-from agent.redact import (
-    redact_sensitive_text,
-    _redact_url_query_params,
-    _redact_url_userinfo,
-)
+from agent.redact import redact_cdp_url
 from hermes_constants import agent_browser_runnable, get_hermes_home
 from utils import env_int, is_truthy_value
 from hermes_cli.config import DEFAULT_CONFIG, cfg_get
@@ -109,28 +105,22 @@ def _build_browser_env() -> dict:
     return env
 
 try:
-    from tools.website_policy import check_website_access as _check_website_access
+    from tools.website_policy import check_website_access
 except Exception:
-    def _check_website_access(url: str, config_path: Optional[Path] = None) -> Optional[dict[str, str]]:
-        return None
-
-check_website_access: Callable[..., Optional[dict[str, str]]] = _check_website_access
+    check_website_access = lambda url: None  # noqa: E731 — fail-open if policy module unavailable
 
 try:
     from tools.url_safety import (
         is_safe_url as _is_safe_url,
         is_always_blocked_url as _is_always_blocked_url,
         normalize_url_for_request as _normalize_url_for_request,
+        sensitive_query_param_name as _sensitive_query_param_name,
     )
 except Exception:
-    def _is_safe_url(url: str) -> bool:
-        return False
-
-    def _is_always_blocked_url(url: str) -> bool:
-        return True
-
-    def _normalize_url_for_request(url: str) -> str:
-        return url
+    _is_safe_url = lambda url: False  # noqa: E731 — fail-closed: block all if safety module unavailable
+    _is_always_blocked_url = lambda url: True  # noqa: E731 — fail-closed on the floor too
+    _normalize_url_for_request = lambda url: url  # noqa: E731 — best-effort fallback
+    _sensitive_query_param_name = lambda url: None  # noqa: E731 — best-effort fallback
 # Browser-provider ABC + registry — PR #25214 moved the per-vendor providers
 # (Browserbase / Browser Use / Firecrawl) out of ``tools/browser_providers/``
 # and into ``plugins/browser/<vendor>/``. The dispatcher consults the
@@ -156,8 +146,7 @@ from tools.tool_backend_helpers import normalize_browser_cloud_provider
 try:
     from tools.browser_camofox import is_camofox_mode as _is_camofox_mode
 except ImportError:
-    def _is_camofox_mode() -> bool:
-        return False
+    _is_camofox_mode = lambda: False  # noqa: E731
 
 logger = logging.getLogger(__name__)
 
@@ -253,21 +242,13 @@ _command_timeout_resolved = False
 def _sanitize_url_for_logs(value: object) -> str:
     """Mask secrets in logged browser endpoint URLs and URL-like errors.
 
-    The global ``redact_sensitive_text`` deliberately passes web-URL query
-    params and ``user:pass@`` userinfo through unmasked (OAuth callbacks,
-    magic-link / pre-signed URLs the agent is meant to follow — see the
-    web-URL note in ``agent/redact.py``). CDP discovery endpoints are NOT
-    such a workflow: their query-string tokens and userinfo passwords are
-    pure credentials that must never reach the logs. So at these log sites
-    we opt INTO the URL redactors that the global pass leaves off, reusing
-    the shared ``redact.py`` helpers rather than a second regex.
+    Thin wrapper over :func:`agent.redact.redact_cdp_url`, which is the single
+    source of truth for CDP-URL log redaction. Kept as a local name because
+    several browser-tool log sites reference it; the redaction policy itself
+    lives once in ``redact.py`` so the browser tool and the CDP supervisor
+    cannot drift apart.
     """
-    text = redact_sensitive_text(str(value))
-    if not text:
-        return text
-    text = _redact_url_query_params(text)
-    text = _redact_url_userinfo(text)
-    return text
+    return redact_cdp_url(value)
 
 
 def _get_command_timeout() -> int:
@@ -562,7 +543,7 @@ def _ensure_cdp_supervisor(task_id: str) -> None:
     if not cdp_url:
         return
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY
+        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
 
         policy, timeout_s = _get_dialog_policy_config()
         SUPERVISOR_REGISTRY.get_or_start(
@@ -582,7 +563,7 @@ def _ensure_cdp_supervisor(task_id: str) -> None:
 def _stop_cdp_supervisor(task_id: str) -> None:
     """Stop the CDP supervisor for ``task_id`` if one exists. No-op otherwise."""
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY
+        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
 
         SUPERVISOR_REGISTRY.stop(task_id)
     except Exception as exc:
@@ -819,6 +800,20 @@ def _is_local_backend() -> bool:
     that the terminal cannot.  In this case, SSRF protection should be
     enabled even though the browser is technically "local".
     """
+    # A CDP override points the browser at a separate Chrome process whose
+    # network position is not guaranteed to match the terminal (it may live
+    # off-host). Don't treat it as a trusted local backend — otherwise a
+    # model-driven navigate could reach internal/metadata services reachable
+    # from the CDP host but not the terminal. This MUST be checked before the
+    # camofox short-circuit below so a Camofox backend combined with a CDP
+    # override still fails the local check instead of returning local and
+    # skipping the private/internal SSRF gate. The override is honored from
+    # either the BROWSER_CDP_URL env var or a persistent `browser.cdp_url`
+    # config (both via _get_cdp_override(), and both now suppress camofox in
+    # browser_camofox.py). _is_local_mode() already treats any CDP override as
+    # non-local; keep the two helpers in agreement.
+    if _get_cdp_override():
+        return False
     if _is_camofox_mode():
         return True
     if _get_cloud_provider() is not None:
@@ -1293,17 +1288,56 @@ def _is_local_sidecar_key(session_key: str) -> bool:
     return session_key.endswith(_LOCAL_SUFFIX)
 
 
-def _last_session_key(task_id: str) -> str:
-    """Return the session key to use for a non-nav browser tool call.
+def _bare_task_id_for_session_key(session_key: str) -> str:
+    """Return the owning bare task id for an opaque browser session key."""
+    if _is_local_sidecar_key(session_key):
+        return session_key[: -len(_LOCAL_SUFFIX)]
+    return session_key
 
-    If a previous ``browser_navigate`` on this task_id set a last-active key,
-    use it so snapshot/click/fill/etc. hit the same session.  Otherwise fall
-    back to the bare task_id (matches original behavior for tasks that never
-    triggered hybrid routing).
+
+def _session_info_owned_by_task(session_info: Dict[str, Any], task_id: str, session_key: str) -> bool:
+    """Return whether ``session_info`` still belongs to ``task_id``/``session_key``.
+
+    Sessions created by current code carry explicit ownership metadata. Treat
+    older in-memory entries without those fields as valid for hot-reload/test
+    compatibility, but reject any explicit mismatch before a non-navigation
+    tool can act on the wrong tab/session.
+    """
+    owner = session_info.get("owner_task_id")
+    key = session_info.get("session_key")
+    if owner is not None and owner != task_id:
+        return False
+    if key is not None and key != session_key:
+        return False
+    return True
+
+
+def _last_session_key(task_id: str) -> str:
+    """Return the live session key to use for a non-nav browser tool call.
+
+    ``browser_navigate`` records which concrete session key served a task's
+    most recent successful navigation. Non-navigation tools must reuse that key
+    so click/fill/snapshot land in the same browser. If the recorded owner was
+    later cleaned up or ownership metadata no longer matches, fail closed by
+    dropping the stale binding instead of silently recreating or mutating the
+    wrong browser.
     """
     if task_id is None:
         task_id = "default"
-    return _last_active_session_key.get(task_id, task_id)
+    recorded_key = _last_active_session_key.get(task_id)
+    if not recorded_key:
+        return task_id
+    with _cleanup_lock:
+        session_info = _active_sessions.get(recorded_key)
+        if session_info and _session_info_owned_by_task(session_info, task_id, recorded_key):
+            return recorded_key
+        _last_active_session_key.pop(task_id, None)
+    logger.debug(
+        "browser session ownership: dropping stale/mismatched last-active binding %s -> %s",
+        task_id,
+        recorded_key,
+    )
+    return task_id
 
 
 def _allow_private_urls() -> bool:
@@ -1356,8 +1390,7 @@ def _socket_safe_tmpdir() -> str:
 # Both forms flow through the same _active_sessions / _run_browser_command /
 # cleanup_browser code paths — the key is opaque to those internals.
 #
-# Stores: session_name (always), optional bb_session_id/cdp_url, and backend
-# metadata such as local CDP sidecar PID/profile paths.
+# Stores: session_name (always), bb_session_id + cdp_url (cloud mode only)
 _active_sessions: Dict[str, Dict[str, Any]] = {}  # session_key -> {session_name, ...}
 _recording_sessions: set = set()  # session_keys with active recordings
 
@@ -1379,17 +1412,8 @@ _cleanup_done = False
 # Session inactivity timeout (seconds) - cleanup if no activity for this long.
 # config.yaml is authoritative; BROWSER_INACTIVITY_TIMEOUT remains a legacy
 # fallback so old deployments keep working if they have not migrated yet.
-_DEFAULT_BROWSER_CONFIG = DEFAULT_CONFIG.get("browser", {})
-_DEFAULT_BROWSER_CONFIG_DICT: Dict[str, Any] = (
-    cast(Dict[str, Any], _DEFAULT_BROWSER_CONFIG)
-    if isinstance(_DEFAULT_BROWSER_CONFIG, dict)
-    else {}
-)
-_DEFAULT_INACTIVITY_TIMEOUT_RAW = _DEFAULT_BROWSER_CONFIG_DICT.get("inactivity_timeout", 120)
-DEFAULT_SESSION_INACTIVITY_TIMEOUT = (
-    int(_DEFAULT_INACTIVITY_TIMEOUT_RAW)
-    if isinstance(_DEFAULT_INACTIVITY_TIMEOUT_RAW, (str, int, float))
-    else 120
+DEFAULT_SESSION_INACTIVITY_TIMEOUT = int(
+    DEFAULT_CONFIG.get("browser", {}).get("inactivity_timeout", 120)
 )
 
 
@@ -1497,12 +1521,6 @@ def _cleanup_inactive_browser_sessions():
         except Exception as e:
             logger.warning("Error cleaning up inactive session %s: %s", task_id, e)
 
-    if sessions_to_cleanup:
-        try:
-            _reap_orphaned_chromium_processes()
-        except Exception as e:
-            logger.debug("Stray Chromium reap after inactivity cleanup failed: %s", e)
-
 
 def _write_owner_pid(socket_dir: str, session_name: str) -> None:
     """Record the current hermes PID as the owner of a browser socket dir.
@@ -1589,10 +1607,10 @@ def _verify_reapable_browser_daemon(daemon_pid: int, socket_dir: str,
         socket_base_l and socket_base_l in cmdline)
     if not bound:
         try:
-            environ = getattr(proc, "environ", None)
-            env = environ() if callable(environ) else {}
-            env_dir = env.get("AGENT_BROWSER_SOCKET_DIR", "") if isinstance(env, dict) else ""
-            bound = bool(env_dir) and os.path.normpath(str(env_dir)) == os.path.normpath(socket_dir)
+            env_dir = (proc.environ() or {}).get(
+                "AGENT_BROWSER_SOCKET_DIR", "")
+            bound = bool(env_dir) and os.path.normpath(env_dir) == \
+                os.path.normpath(socket_dir)
         except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
             # environ() can be denied even same-user on some platforms.
             # cmdline already failed to bind — fail closed.
@@ -1606,207 +1624,6 @@ def _verify_reapable_browser_daemon(daemon_pid: int, socket_dir: str,
         return False
 
     return True
-
-
-_AGENT_BROWSER_CHROME_PROFILE_PREFIX = "agent-browser-chrome-"
-_MIN_STRAY_CHROMIUM_REAP_AGE_SECONDS = 300
-
-
-def _cmdline_parts(cmdline: object) -> list[str]:
-    """Normalize a psutil cmdline value into a list of string arguments."""
-    if isinstance(cmdline, (list, tuple)):
-        return [str(part) for part in cmdline if part is not None]
-    if isinstance(cmdline, str):
-        return [part for part in cmdline.split() if part]
-    return []
-
-
-def _agent_browser_chrome_profile_from_cmdline(cmdline: object) -> Optional[str]:
-    """Return the agent-browser Chromium profile path from a process cmdline.
-
-    agent-browser launches local Chromium with a temporary profile named
-    ``agent-browser-chrome-<uuid>``.  When the daemon that owns that browser is
-    lost (gateway restart, crash, timeout edge cases), the Chromium tree may be
-    reparented to PID 1 and the socket directory may already be gone, so the
-    daemon reaper above cannot find it.  The profile path is the remaining safe
-    marker tying these processes to Hermes-managed local browser sessions.
-    """
-    for arg in _cmdline_parts(cmdline):
-        if not arg.startswith("--user-data-dir="):
-            continue
-        profile = arg.split("=", 1)[1].strip()
-        if os.path.basename(os.path.normpath(profile)).startswith(
-            _AGENT_BROWSER_CHROME_PROFILE_PREFIX
-        ):
-            return profile
-    return None
-
-
-def _crashpad_handler_pid_from_cmdline(cmdline: object) -> Optional[int]:
-    """Extract ``--crashpad-handler-pid=<pid>`` from a Chromium cmdline."""
-    for arg in _cmdline_parts(cmdline):
-        if not arg.startswith("--crashpad-handler-pid="):
-            continue
-        try:
-            return int(arg.split("=", 1)[1])
-        except (TypeError, ValueError):
-            return None
-    return None
-
-
-def _agent_browser_chrome_profile_is_safe(profile: str) -> bool:
-    """Return True only for Hermes/agent-browser temp profiles under tmpdir."""
-    try:
-        profile_path = Path(profile).expanduser().resolve(strict=False)
-        tmp_root = Path(_socket_safe_tmpdir()).expanduser().resolve(strict=False)
-    except OSError:
-        return False
-    if not profile_path.name.startswith(_AGENT_BROWSER_CHROME_PROFILE_PREFIX):
-        return False
-    try:
-        profile_path.relative_to(tmp_root)
-        return True
-    except ValueError:
-        return False
-
-
-def _looks_like_agent_browser_process(info: dict[str, Any]) -> bool:
-    name = str(info.get("name") or "").lower()
-    cmdline = " ".join(_cmdline_parts(info.get("cmdline"))).lower()
-    return "agent-browser" in name or "agent-browser" in cmdline
-
-
-def _looks_like_chrome_crashpad(info: dict[str, Any]) -> bool:
-    name = str(info.get("name") or "").lower()
-    cmdline = " ".join(_cmdline_parts(info.get("cmdline"))).lower()
-    return "crashpad" in name or "chrome_crashpad_handler" in cmdline
-
-
-def _reap_orphaned_chromium_processes(
-    min_age_seconds: Optional[int] = None,
-) -> int:
-    """Reap stray local Chromium processes left after agent-browser exits.
-
-    The normal cleanup path closes an agent-browser session through its socket
-    directory and daemon PID.  In production we also see a second leak shape:
-    the daemon/socket dir is already gone, but the headless Chromium tree keeps
-    running under PID 1 with ``--user-data-dir=/tmp/agent-browser-chrome-*``.
-    Those processes are safe to reap once they are older than the inactivity
-    timeout because that profile naming convention is generated by
-    agent-browser for ephemeral local sessions, not by user Chrome profiles.
-
-    Returns the number of profile groups reaped.
-    """
-    try:
-        import psutil
-    except ImportError:  # psutil is a hard dep; defensive only
-        logger.debug("Skipping stray Chromium reaper: psutil unavailable")
-        return 0
-
-    if min_age_seconds is None:
-        min_age_seconds = max(
-            _MIN_STRAY_CHROMIUM_REAP_AGE_SECONDS,
-            int(BROWSER_SESSION_INACTIVITY_TIMEOUT) * 2,
-        )
-    min_age_seconds = max(0, int(min_age_seconds))
-
-    now = time.time()
-    proc_info_by_pid: dict[int, dict[str, Any]] = {}
-    groups: dict[str, dict[str, Any]] = {}
-
-    for proc in psutil.process_iter(["pid", "ppid", "create_time", "name", "cmdline"]):
-        info = getattr(proc, "info", {}) or {}
-        raw_pid = info.get("pid")
-        if raw_pid is None:
-            continue
-        try:
-            pid = int(raw_pid)
-        except (TypeError, ValueError):
-            continue
-        proc_info_by_pid[pid] = info
-        profile = _agent_browser_chrome_profile_from_cmdline(info.get("cmdline"))
-        if not profile or not _agent_browser_chrome_profile_is_safe(profile):
-            continue
-        group = groups.setdefault(
-            profile,
-            {
-                "pids": set(),
-                "ppids": {},
-                "create_times": [],
-                "crashpad_pids": set(),
-            },
-        )
-        group["pids"].add(pid)
-        try:
-            group["ppids"][pid] = int(info.get("ppid") or 0)
-        except (TypeError, ValueError):
-            group["ppids"][pid] = 0
-        try:
-            group["create_times"].append(float(info.get("create_time") or now))
-        except (TypeError, ValueError):
-            group["create_times"].append(now)
-        crashpad_pid = _crashpad_handler_pid_from_cmdline(info.get("cmdline"))
-        if crashpad_pid is not None:
-            group["crashpad_pids"].add(crashpad_pid)
-
-    if not groups:
-        return 0
-
-    from tools.process_registry import ProcessRegistry
-
-    reaped_profiles = 0
-    for profile, group in groups.items():
-        create_times = group.get("create_times") or [now]
-        youngest_age = now - max(create_times)
-        if youngest_age < min_age_seconds:
-            continue
-
-        pids: set[int] = set(group["pids"])
-        ppids: dict[int, int] = dict(group["ppids"])
-        root_pids = sorted(pid for pid in pids if ppids.get(pid) not in pids)
-        if any(
-            _looks_like_agent_browser_process(proc_info_by_pid.get(ppids.get(pid, 0), {}))
-            for pid in root_pids
-        ):
-            logger.debug(
-                "Skipping Chromium profile %s: root browser still has a live "
-                "agent-browser parent",
-                profile,
-            )
-            continue
-        terminated: set[int] = set()
-        for pid in root_pids:
-            try:
-                ProcessRegistry._terminate_host_pid(pid)
-                terminated.add(pid)
-            except (ProcessLookupError, PermissionError, OSError) as exc:
-                logger.debug("Could not terminate stray Chromium pid %s: %s", pid, exc)
-
-        # Crashpad handlers are often reparented to PID 1 and do not include the
-        # profile path in their own cmdline.  Kill only when the referenced PID
-        # still looks like a Chrome crashpad handler to avoid recycled-PID DoS.
-        for pid in sorted(set(group["crashpad_pids"]) - terminated):
-            info = proc_info_by_pid.get(pid) or {}
-            if not _looks_like_chrome_crashpad(info):
-                continue
-            try:
-                ProcessRegistry._terminate_host_pid(pid)
-            except (ProcessLookupError, PermissionError, OSError) as exc:
-                logger.debug("Could not terminate stray crashpad pid %s: %s", pid, exc)
-
-        try:
-            shutil.rmtree(profile, ignore_errors=True)
-        except OSError as exc:
-            logger.debug("Could not remove stray Chromium profile %s: %s", profile, exc)
-        reaped_profiles += 1
-        logger.info(
-            "Reaped stray Chromium profile %s (pids=%s, youngest_age=%ss)",
-            profile,
-            sorted(pids),
-            int(youngest_age),
-        )
-
-    return reaped_profiles
 
 
 def _reap_orphaned_browser_sessions():
@@ -1833,11 +1650,6 @@ def _reap_orphaned_browser_sessions():
     Safe to call from any context — atexit, cleanup thread, or on demand.
     """
     import glob
-
-    try:
-        _reap_orphaned_chromium_processes()
-    except Exception as exc:
-        logger.debug("Stray Chromium reap failed: %s", exc)
 
     tmpdir = _socket_safe_tmpdir()
     pattern = os.path.join(tmpdir, "agent-browser-h_*")
@@ -2004,7 +1816,7 @@ atexit.register(_stop_browser_cleanup_thread)
 # Tool Schemas
 # ============================================================================
 
-BROWSER_TOOL_SCHEMAS: List[Dict[str, Any]] = [
+BROWSER_TOOL_SCHEMAS = [
     {
         "name": "browser_navigate",
         "description": "Navigate to a URL in the browser. Initializes the session and loads the page. Must be called before other browser tools. For simple information retrieval, prefer web_search or web_extract (faster, cheaper). For plain-text endpoints — URLs ending in .md, .txt, .json, .yaml, .yml, .csv, .xml, raw.githubusercontent.com, or any documented API endpoint — prefer curl via the terminal tool or web_extract; the browser stack is overkill and much slower for these. Use browser tools when you need to interact with a page (click, fill forms, dynamic content). Returns a compact page snapshot with interactive elements and ref IDs — no need to call browser_snapshot separately after navigating.",
@@ -2158,216 +1970,25 @@ BROWSER_TOOL_SCHEMAS: List[Dict[str, Any]] = [
 # Utility Functions
 # ============================================================================
 
-
-def _split_browser_extra_args(raw: str) -> list[str]:
-    """Parse AGENT_BROWSER_ARGS / AGENT_BROWSER_CHROME_FLAGS.
-
-    Historical docs used comma-separated flags while some operators naturally
-    set space-separated flags.  We support both for the local CDP sidecar.
-    """
-    if not raw:
-        return []
-    return [part for part in re.split(r"[\s,]+", raw.strip()) if part]
-
-
-def _is_snap_chromium_executable(path: str | None) -> bool:
-    """Return True when ``path`` points at Ubuntu's snap Chromium wrapper/build."""
-    if not path:
-        return False
-    candidate = shutil.which(path) or path
-    normalized = os.path.realpath(candidate)
-    return (
-        candidate == "/snap/bin/chromium"
-        or "/snap/chromium/" in normalized
-        or normalized.startswith("/snap/bin/chromium")
-    )
-
-
-def _configured_chromium_executable() -> Optional[str]:
-    """Return the Chrome/Chromium executable agent-browser would likely use."""
-    explicit = os.environ.get("AGENT_BROWSER_EXECUTABLE_PATH", "").strip()
-    if explicit:
-        return shutil.which(explicit) or explicit
-    for name in ("google-chrome", "chromium", "chromium-browser", "chrome"):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
-
-
-def _should_use_local_cdp_sidecar() -> bool:
-    """Use a Hermes-launched CDP Chrome sidecar for snap Chromium.
-
-    Ubuntu's snap Chromium can expose CDP correctly when launched directly, but
-    agent-browser's built-in local launcher can hang waiting for the browser to
-    attach.  On ARM64 systems where Chrome-for-Testing is unavailable and the
-    distro Chromium is a snap stub, launching Chrome ourselves and connecting
-    agent-browser via ``--cdp`` avoids repeated timed-out launches and orphaned
-    Chromium trees.
-    """
-    if os.name == "nt" or _get_browser_engine() != "auto":
-        return False
-    return _is_snap_chromium_executable(_configured_chromium_executable())
-
-
-def _reserve_local_port() -> int:
-    import socket
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _wait_for_cdp_websocket(port: int, timeout: float = 20.0) -> str:
-    deadline = time.monotonic() + timeout
-    version_url = f"http://127.0.0.1:{port}/json/version"
-    last_error = ""
-    while time.monotonic() < deadline:
-        try:
-            response = requests.get(version_url, timeout=1)
-            response.raise_for_status()
-            ws_url = str(response.json().get("webSocketDebuggerUrl") or "").strip()
-            if ws_url:
-                return ws_url
-        except Exception as exc:
-            last_error = str(exc)
-        time.sleep(0.25)
-    raise RuntimeError(
-        f"Timed out waiting for Chromium CDP on {version_url}: {last_error}"
-    )
-
-
-def _launch_local_cdp_sidecar(session_name: str) -> dict[str, Any]:
-    """Launch local Chromium directly and return per-session CDP metadata."""
-    import uuid
-
-    executable = _configured_chromium_executable()
-    if not executable:
-        raise FileNotFoundError("No Chrome/Chromium executable found for CDP sidecar")
-
-    profile_dir = os.path.join(
-        _socket_safe_tmpdir(),
-        f"{_AGENT_BROWSER_CHROME_PROFILE_PREFIX}{uuid.uuid4()}",
-    )
-    os.makedirs(profile_dir, mode=0o700, exist_ok=True)
-    port = _reserve_local_port()
-    log_path = os.path.join(profile_dir, "chrome-stderr.log")
-
-    browser_env = _build_browser_env()
-    browser_env["PATH"] = _merge_browser_path(browser_env.get("PATH", ""))
-
-    extra_raw = (
-        browser_env.get("AGENT_BROWSER_ARGS")
-        or browser_env.get("AGENT_BROWSER_CHROME_FLAGS")
-        or ""
-    )
-    extra_args = _split_browser_extra_args(extra_raw)
-    if _needs_chromium_sandbox_bypass() and "--no-sandbox" not in extra_args:
-        extra_args.append("--no-sandbox")
-    if "--disable-dev-shm-usage" not in extra_args:
-        extra_args.append("--disable-dev-shm-usage")
-
-    cmd = [
-        executable,
-        "--headless=new",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-background-networking",
-        "--disable-component-update",
-        "--disable-default-apps",
-        "--disable-sync",
-        "--remote-debugging-address=127.0.0.1",
-        f"--remote-debugging-port={port}",
-        f"--user-data-dir={profile_dir}",
-    ] + extra_args + ["about:blank"]
-
-    log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=log_fd,
-            env=browser_env,
-            start_new_session=(os.name != "nt"),
-        )
-    finally:
-        os.close(log_fd)
-
-    try:
-        cdp_url = _wait_for_cdp_websocket(port)
-    except Exception:
-        try:
-            from tools.process_registry import ProcessRegistry
-            ProcessRegistry._terminate_host_pid(proc.pid)
-        finally:
-            shutil.rmtree(profile_dir, ignore_errors=True)
-        raise
-
-    return {
-        "cdp_url": cdp_url,
-        "local_cdp_pid": proc.pid,
-        "local_cdp_profile_dir": profile_dir,
-        "local_cdp_port": port,
-        "local_cdp_log_path": log_path,
-        "features": {"local": True, "snap_cdp_sidecar": True},
-    }
-
-
-def _cleanup_local_cdp_sidecar_session(
-    session_info: dict[str, Any],
-    *,
-    task_id: str = "",
-) -> None:
-    """Terminate a Hermes-launched Chromium CDP sidecar and remove its profile."""
-    local_cdp_pid = session_info.get("local_cdp_pid")
-    if local_cdp_pid:
-        try:
-            from tools.process_registry import ProcessRegistry
-            ProcessRegistry._terminate_host_pid(int(local_cdp_pid))
-            logger.debug("Killed local CDP sidecar pid %s for %s", local_cdp_pid, task_id)
-        except (ProcessLookupError, ValueError, TypeError, PermissionError, OSError):
-            logger.debug("Could not kill local CDP sidecar pid for %s", task_id)
-    local_profile = str(session_info.get("local_cdp_profile_dir") or "")
-    if local_profile and _agent_browser_chrome_profile_is_safe(local_profile):
-        shutil.rmtree(local_profile, ignore_errors=True)
-
-
-def _create_local_session(task_id: str) -> Dict[str, Any]:
+def _create_local_session(task_id: str) -> Dict[str, str]:
     import uuid
     session_name = f"h_{uuid.uuid4().hex[:10]}"
     logger.info("Created local browser session %s for task %s",
                 session_name, task_id)
-    session: Dict[str, Any] = {
+    return {
         "session_name": session_name,
         "bb_session_id": None,
         "cdp_url": None,
         "features": {"local": True},
     }
-    if _should_use_local_cdp_sidecar():
-        try:
-            session.update(_launch_local_cdp_sidecar(session_name))
-            logger.info(
-                "Created snap Chromium CDP sidecar for session %s on port %s",
-                session_name,
-                session.get("local_cdp_port"),
-            )
-        except Exception as exc:
-            logger.warning(
-                "Could not launch snap Chromium CDP sidecar for %s; falling "
-                "back to agent-browser local launcher: %s",
-                session_name,
-                exc,
-            )
-    return session
 
 
-def _create_cdp_session(task_id: str, cdp_url: str) -> Dict[str, Any]:
+def _create_cdp_session(task_id: str, cdp_url: str) -> Dict[str, str]:
     """Create a session that connects to a user-supplied CDP endpoint."""
     import uuid
     session_name = f"cdp_{uuid.uuid4().hex[:10]}"
     logger.info("Created CDP browser session %s → %s for task %s",
-                session_name, cdp_url, task_id)
+                session_name, _sanitize_url_for_logs(cdp_url), task_id)
     return {
         "session_name": session_name,
         "bb_session_id": None,
@@ -2457,19 +2078,16 @@ def _get_session_info(task_id: Optional[str] = None) -> Dict[str, Any]:
                     session_info["fallback_reason"] = str(e)
                     session_info["fallback_provider"] = provider_name
 
-    existing_session = None
     with _cleanup_lock:
         # Double-check: another thread may have created a session while we
         # were doing the network call. Use the existing one to avoid leaking
-        # duplicate local CDP sidecars (or other orphan sessions).
-        existing_session = _active_sessions.get(task_id)
-        if existing_session is None:
-            _active_sessions[task_id] = session_info
-
-    if existing_session is not None:
-        if isinstance(session_info, dict):
-            _cleanup_local_cdp_sidecar_session(session_info, task_id=task_id)
-        return existing_session
+        # orphan cloud sessions.
+        if task_id in _active_sessions:
+            return _active_sessions[task_id]
+        session_info = dict(session_info)
+        session_info.setdefault("session_key", task_id)
+        session_info.setdefault("owner_task_id", _bare_task_id_for_session_key(task_id))
+        _active_sessions[task_id] = session_info
 
     # Lazy-start the CDP supervisor now that the session exists (if the
     # backend surfaces a CDP URL via override or session_info["cdp_url"]).
@@ -2639,7 +2257,7 @@ def _extract_screenshot_path_from_text(text: str) -> Optional[str]:
 def _run_browser_command(
     task_id: str,
     command: str,
-    args: Optional[List[str]] = None,
+    args: List[str] = None,
     timeout: Optional[int] = None,
     _engine_override: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -3000,22 +2618,16 @@ def _extract_relevant_content(
     extraction_prompt = redact_sensitive_text(extraction_prompt)
 
     try:
+        call_kwargs = {
+            "task": "web_extract",
+            "messages": [{"role": "user", "content": extraction_prompt}],
+            "max_tokens": 4000,
+            "temperature": 0.1,
+        }
         model = _get_extraction_model()
         if model:
-            response = call_llm(
-                task="web_extract",
-                messages=[{"role": "user", "content": extraction_prompt}],
-                max_tokens=4000,
-                temperature=0.1,
-                model=model,
-            )
-        else:
-            response = call_llm(
-                task="web_extract",
-                messages=[{"role": "user", "content": extraction_prompt}],
-                max_tokens=4000,
-                temperature=0.1,
-            )
+            call_kwargs["model"] = model
+        response = call_llm(**call_kwargs)
         extracted = (response.choices[0].message.content or "").strip() or _truncate_snapshot(snapshot_text)
         # Redact any secrets the auxiliary LLM may have echoed back.
         return redact_sensitive_text(extracted)
@@ -3052,6 +2664,27 @@ def _truncate_snapshot(snapshot_text: str, max_chars: int = 8000) -> str:
     if remaining > 0:
         result.append(f'\n[... {remaining} more lines truncated, use browser_snapshot for full content]')
     return '\n'.join(result)
+
+
+def _redact_browser_output(value: Any) -> Any:
+    """Redact secrets from browser-originated data before returning to the model.
+
+    Browser snapshots, console messages, JS exceptions, and eval results can
+    contain page-rendered API keys, cookies, bearer tokens, or pasted secrets.
+    Tool output is a model boundary, so force redaction here even if global log
+    redaction is disabled for debugging.
+    """
+    from agent.redact import redact_sensitive_text
+
+    if isinstance(value, str):
+        return redact_sensitive_text(value, force=True)
+    if isinstance(value, list):
+        return [_redact_browser_output(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_browser_output(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _redact_browser_output(item) for key, item in value.items()}
+    return value
 
 
 # ============================================================================
@@ -3103,13 +2736,28 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
     nav_session_key = _navigation_session_key(effective_task_id, url)
     auto_local_this_nav = _is_local_sidecar_key(nav_session_key)
 
+    sensitive_query_key = _sensitive_query_param_name(url)
+    if sensitive_query_key and not _is_local_backend() and not auto_local_this_nav:
+        return json.dumps({
+            "success": False,
+            "error": (
+                "Blocked: URL contains a credential-like query parameter "
+                f"({sensitive_query_key}). Cloud browser backends are third-party "
+                "readers; use a local browser/CDP session or remove the sensitive "
+                "query parameter before navigating."
+            ),
+        })
+
     # Always-blocked floor: cloud metadata / IMDS endpoints are denied
     # regardless of backend, hybrid routing, or allow_private_urls.
     # There's no legitimate agent use case for navigating to
     # 169.254.169.254 / metadata.google.internal / ECS task metadata
     # via a browser, and routing those to a local Chromium sidecar
     # on an EC2/GCP/Azure host exfiltrates IAM credentials (#16234).
-    if not _is_local_backend() and _is_always_blocked_url(url):
+    # The floor is UNCONDITIONAL — it must fire for every backend,
+    # including the pure-local headless Chromium and off-host CDP cases
+    # (a local Chromium on a cloud VM still reaches the host IMDS).
+    if _is_always_blocked_url(url):
         return json.dumps({
             "success": False,
             "error": "Blocked: URL targets a cloud metadata endpoint",
@@ -3166,11 +2814,6 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
         timeout=_get_open_command_timeout(first_open=is_first_nav),
     )
 
-    # Remember which session served this nav so snapshot/click/fill/...
-    # on the same task_id hit it (critical when hybrid routing has both a
-    # cloud session and a local sidecar alive concurrently).
-    _last_active_session_key[effective_task_id] = nav_session_key
-
     if result.get("success"):
         data = result.get("data", {})
         title = data.get("title", "")
@@ -3182,12 +2825,11 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
         # Skipped for local backends (same rationale as the pre-nav check),
         # and for the hybrid local sidecar (we're already on a local browser
         # hitting a private URL by design).
-        # Always-blocked floor (cloud metadata / IMDS) is enforced even
-        # when auto_local_this_nav is true — see pre-nav check for
-        # rationale (#16234).
+        # Always-blocked floor (cloud metadata / IMDS) is enforced for every
+        # backend and even when auto_local_this_nav is true — see pre-nav
+        # check for rationale (#16234).
         if (
-            not _is_local_backend()
-            and final_url
+            final_url
             and final_url != url
             and _is_always_blocked_url(final_url)
         ):
@@ -3215,6 +2857,10 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
             "url": final_url,
             "title": title
         }
+        # Remember only a successful, non-blocked navigation as the task owner.
+        # Failed opens and blocked redirects must not retarget follow-up clicks
+        # or snapshots to a newly-created but irrelevant session.
+        _last_active_session_key[effective_task_id] = nav_session_key
         _copy_fallback_warning(response, result)
 
         # Detect common "blocked" page patterns from title/url
@@ -3256,7 +2902,7 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
                 refs = snap_data.get("refs", {})
                 if len(snapshot_text) > SNAPSHOT_SUMMARIZE_THRESHOLD:
                     snapshot_text = _truncate_snapshot(snapshot_text)
-                response["snapshot"] = snapshot_text
+                response["snapshot"] = _redact_browser_output(snapshot_text)
                 response["element_count"] = len(refs) if refs else 0
                 if snap_result.get("fallback_warning") and not response.get("fallback_warning"):
                     _copy_fallback_warning(response, snap_result)
@@ -3344,7 +2990,7 @@ def browser_snapshot(
 
         response = {
             "success": True,
-            "snapshot": snapshot_text,
+            "snapshot": _redact_browser_output(snapshot_text),
             "element_count": len(refs) if refs else 0
         }
         _copy_fallback_warning(response, result)
@@ -3353,12 +2999,12 @@ def browser_snapshot(
         # supervisor is attached to this task. No-op otherwise. See
         # website/docs/developer-guide/browser-supervisor.md.
         try:
-            from tools.browser_supervisor import SUPERVISOR_REGISTRY
+            from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
             _supervisor = SUPERVISOR_REGISTRY.get(effective_task_id)
             if _supervisor is not None:
                 _sv_snap = _supervisor.snapshot()
                 if _sv_snap.active:
-                    response.update(_sv_snap.to_dict())
+                    response.update(_redact_browser_output(_sv_snap.to_dict()))
         except Exception as _sv_exc:
             logger.debug("supervisor snapshot merge failed: %s", _sv_exc)
 
@@ -3387,6 +3033,9 @@ def browser_click(ref: str, task_id: Optional[str] = None) -> str:
         return camofox_click(ref, task_id)
 
     effective_task_id = _last_session_key(task_id or "default")
+    blocked = _blocked_private_page_action(effective_task_id, "click")
+    if blocked is not None:
+        return blocked
 
     # Ensure ref starts with @
     if not ref.startswith("@"):
@@ -3425,6 +3074,9 @@ def browser_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
         return camofox_type(ref, text, task_id)
 
     effective_task_id = _last_session_key(task_id or "default")
+    blocked = _blocked_private_page_action(effective_task_id, "type")
+    if blocked is not None:
+        return blocked
 
     # Ensure ref starts with @
     if not ref.startswith("@"):
@@ -3490,7 +3142,7 @@ def browser_scroll(direction: str, task_id: Optional[str] = None) -> str:
         from tools.browser_camofox import camofox_scroll
         # Camofox REST API doesn't support pixel args; use repeated calls
         _SCROLL_REPEATS = 5
-        result = json.dumps({"success": False, "error": "Camofox scroll did not run"})
+        result = None
         for _ in range(_SCROLL_REPEATS):
             result = camofox_scroll(direction, task_id)
         return result
@@ -3530,6 +3182,25 @@ def browser_back(task_id: Optional[str] = None) -> str:
     result = _run_browser_command(effective_task_id, "back", [])
 
     if result.get("success"):
+        # Browser history can land on a private/internal/cloud-metadata
+        # address that the browser_navigate preflight never saw (e.g. a
+        # redirect chain from an earlier legitimate navigation touched an
+        # internal host, or client-side history was otherwise manipulated).
+        # Re-check post-navigation, matching every other content-returning
+        # entry point (browser_snapshot/vision/console/eval, and click/type/
+        # press via _blocked_private_page_action) — the floor must fire for
+        # every backend, not just the initial navigate.
+        if _eval_ssrf_guard_active(effective_task_id):
+            _blocked_url = _current_page_private_url(effective_task_id)
+            if _blocked_url:
+                return json.dumps({
+                    "success": False,
+                    "error": (
+                        "Blocked: page URL targets a private or internal address "
+                        f"({_blocked_url}). Browser history navigation (back) "
+                        "landed on this address."
+                    ),
+                }, ensure_ascii=False)
         data = result.get("data", {})
         response = {
             "success": True,
@@ -3560,6 +3231,9 @@ def browser_press(key: str, task_id: Optional[str] = None) -> str:
         return camofox_press(key, task_id)
 
     effective_task_id = _last_session_key(task_id or "default")
+    blocked = _blocked_private_page_action(effective_task_id, "press")
+    if blocked is not None:
+        return blocked
     result = _run_browser_command(effective_task_id, "press", [key])
 
     if result.get("success"):
@@ -3576,7 +3250,21 @@ def browser_press(key: str, task_id: Optional[str] = None) -> str:
         return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
 
 
-
+def _blocked_private_page_action(effective_task_id: str, action: str) -> Optional[str]:
+    """Return a blocked payload when an unsafe cloud page would receive input."""
+    if not _eval_ssrf_guard_active(effective_task_id):
+        return None
+    blocked_url = _current_page_private_url(effective_task_id)
+    if not blocked_url:
+        return None
+    return json.dumps({
+        "success": False,
+        "error": (
+            "Blocked: page URL targets a private or internal address "
+            f"({blocked_url}). Refusing to {action} on this page in this "
+            "browser mode."
+        ),
+    }, ensure_ascii=False)
 
 
 def browser_console(clear: bool = False, expression: Optional[str] = None, task_id: Optional[str] = None) -> str:
@@ -3596,6 +3284,9 @@ def browser_console(clear: bool = False, expression: Optional[str] = None, task_
     """
     # --- JS evaluation mode ---
     if expression is not None:
+        policy_error = _enforce_browser_eval_policy(expression)
+        if policy_error:
+            return json.dumps({"success": False, "error": policy_error}, ensure_ascii=False)
         return _browser_eval(expression, task_id)
 
     # --- Console output mode (original behaviour) ---
@@ -3604,6 +3295,18 @@ def browser_console(clear: bool = False, expression: Optional[str] = None, task_
         return camofox_console(clear, task_id)
 
     effective_task_id = _last_session_key(task_id or "default")
+
+    if _eval_ssrf_guard_active(effective_task_id):
+        _blocked_url = _current_page_private_url(effective_task_id)
+        if _blocked_url:
+            return json.dumps({
+                "success": False,
+                "error": (
+                    "Blocked: page URL targets a private or internal address "
+                    f"({_blocked_url}). This may have been caused by a "
+                    "JavaScript navigation via browser_console."
+                ),
+            }, ensure_ascii=False)
 
     console_args = ["--clear"] if clear else []
     error_args = ["--clear"] if clear else []
@@ -3616,7 +3319,7 @@ def browser_console(clear: bool = False, expression: Optional[str] = None, task_
         for msg in console_result.get("data", {}).get("messages", []):
             messages.append({
                 "type": msg.get("type", "log"),
-                "text": msg.get("text", ""),
+                "text": _redact_browser_output(msg.get("text", "")),
                 "source": "console",
             })
 
@@ -3624,7 +3327,7 @@ def browser_console(clear: bool = False, expression: Optional[str] = None, task_
     if errors_result.get("success"):
         for err in errors_result.get("data", {}).get("errors", []):
             errors.append({
-                "message": err.get("message", ""),
+                "message": _redact_browser_output(err.get("message", "")),
                 "source": "exception",
             })
 
@@ -3709,21 +3412,132 @@ def _current_page_private_url(effective_task_id: str) -> Optional[str]:
     return None
 
 
+_RISKY_BROWSER_EVAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bdocument\s*\.\s*cookie\b", re.I), "document.cookie"),
+    (re.compile(r"\b(?:localStorage|sessionStorage)\b", re.I), "web storage"),
+    (re.compile(r"\bindexedDB\b", re.I), "IndexedDB"),
+    (re.compile(r"\bcaches\s*\.\s*(?:open|match|keys)\b", re.I), "Cache Storage"),
+    (re.compile(r"\bnavigator\s*\.\s*(?:clipboard|credentials|serviceWorker)\b", re.I), "navigator sensitive API"),
+    (re.compile(r"\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\s*\(", re.I), "network request"),
+    (re.compile(r"\bnavigator\s*\.\s*sendBeacon\s*\(", re.I), "network beacon"),
+    (re.compile(r"\bdocument\s*\.\s*forms\b.*\bvalue\b", re.I | re.S), "form value extraction"),
+    (re.compile(r"\bquerySelector(?:All)?\s*\([^)]*(?:input|textarea|password)[^)]*\).*\bvalue\b", re.I | re.S), "form value extraction"),
+)
+_JS_STRING_LITERAL_RE = re.compile(
+    r"""'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`""",
+    re.S,
+)
+_SENSITIVE_BROWSER_EVAL_TOKENS: tuple[tuple[str, str], ...] = (
+    ("cookie", "document.cookie"),
+    ("localStorage", "web storage"),
+    ("sessionStorage", "web storage"),
+    ("indexedDB", "IndexedDB"),
+    ("caches", "Cache Storage"),
+    ("clipboard", "navigator sensitive API"),
+    ("credentials", "navigator sensitive API"),
+    ("serviceWorker", "navigator sensitive API"),
+    ("fetch", "network request"),
+    ("XMLHttpRequest", "network request"),
+    ("WebSocket", "network request"),
+    ("EventSource", "network request"),
+    ("sendBeacon", "network beacon"),
+)
+
+
+def _allow_unsafe_browser_evaluate() -> bool:
+    """Return whether sensitive browser JS evaluation is explicitly allowed.
+
+    ``browser_console(expression=...)`` is useful for read-only DOM inspection,
+    but a malicious page or prompt injection can try to steer the agent into
+    evaluating code that reads cookies/storage/form values or performs network
+    exfiltration.  Keep harmless expressions (``document.title`` etc.) working,
+    while requiring a config opt-in for the dangerous primitives.
+    """
+    try:
+        from hermes_cli.config import read_raw_config
+
+        cfg = read_raw_config()
+        return is_truthy_value(cfg_get(cfg, "browser", "allow_unsafe_evaluate"), default=False)
+    except Exception as e:
+        logger.debug("Could not read browser.allow_unsafe_evaluate from config: %s", e)
+        return False
+
+
+def _decode_js_string_literal(literal: str) -> str:
+    """Best-effort decode of a JavaScript string literal for policy checks.
+
+    This is not a JS parser.  It only normalizes common escaped property names
+    such as ``document["co\\x6fkie"]`` before the fail-closed sensitive-token
+    check below.
+    """
+    if len(literal) < 2:
+        return literal
+    body = literal[1:-1]
+    try:
+        return bytes(body, "utf-8").decode("unicode_escape")
+    except Exception:
+        return body
+
+
+def _decoded_js_string_literals(expression: str) -> list[str]:
+    return [_decode_js_string_literal(match.group(0)) for match in _JS_STRING_LITERAL_RE.finditer(expression)]
+
+
+def _sensitive_browser_eval_token_reason(expression: str) -> Optional[str]:
+    """Return a risk reason for direct or quoted sensitive browser primitives.
+
+    ``browser_console(expression=...)`` executes in the page origin.  A denylist
+    that only searches direct spellings like ``document.cookie`` and ``fetch(``
+    misses equivalent JavaScript property access such as ``document["cookie"]``
+    or ``globalThis["fetch"](...)``.  Treat sensitive primitive names as risky
+    whether they appear as identifiers or decoded string-literal property names.
+    Concatenating all string literals catches simple obfuscations like
+    ``document["coo" + "kie"]`` while the config opt-in preserves the escape
+    hatch for trusted pages.
+    """
+    string_literals = _decoded_js_string_literals(expression)
+    concatenated_literals = "".join(string_literals).lower()
+    for token, reason in _SENSITIVE_BROWSER_EVAL_TOKENS:
+        if re.search(rf"\b{re.escape(token)}\b", expression, re.I):
+            return reason
+        token_lower = token.lower()
+        if any(token_lower in literal.lower() for literal in string_literals):
+            return reason
+        if token_lower in concatenated_literals:
+            return reason
+    return None
+
+
+def _risky_browser_eval_reason(expression: str) -> Optional[str]:
+    """Return a human-readable reason if a JS expression uses risky primitives."""
+    if not expression:
+        return None
+    for pattern, reason in _RISKY_BROWSER_EVAL_PATTERNS:
+        if pattern.search(expression):
+            return reason
+    return _sensitive_browser_eval_token_reason(expression)
+
+
+def _enforce_browser_eval_policy(expression: str) -> Optional[str]:
+    """Fail closed for sensitive browser JS evaluation unless config opts in."""
+    if _allow_unsafe_browser_evaluate():
+        return None
+    reason = _risky_browser_eval_reason(expression)
+    if not reason:
+        return None
+    return (
+        "Blocked: browser_console(expression=...) tried to use sensitive browser "
+        f"JavaScript primitive ({reason}). Use browser_snapshot/browser_get_images/"
+        "browser_console without expression for normal inspection, or set "
+        "browser.allow_unsafe_evaluate: true in config.yaml only for trusted pages "
+        "when this access is explicitly required."
+    )
+
+
 def _browser_eval(expression: str, task_id: Optional[str] = None) -> str:
     """Evaluate a JavaScript expression in the page context and return the result."""
-    if _is_camofox_mode():
-        return _camofox_eval(expression, task_id)
-
     effective_task_id = _last_session_key(task_id or "default")
 
-    # ── Private-network guard (eval return-value path) ──────────────────────
-    # browser_snapshot / browser_vision re-check the page URL before returning
-    # content, but eval returns arbitrary JS results directly — an attacker can
-    # read a private page via `fetch('http://127.0.0.1/secret')` or by reading
-    # the DOM after `location.href = 'http://127.0.0.1/'`, never touching
-    # snapshot/vision.  Close both sub-paths on the same gating condition:
-    #   1. Pre-scan the expression for private-host URL literals (direct fetch).
-    #   2. After eval, re-check the page URL (navigate-then-read).
     if _eval_ssrf_guard_active(effective_task_id):
         blocked_literal = _expression_targets_private_url(expression)
         if blocked_literal:
@@ -3737,6 +3551,19 @@ def _browser_eval(expression: str, task_id: Optional[str] = None) -> str:
                 ),
             }, ensure_ascii=False)
 
+    # Camofox keeps its own raw-``task_id``-keyed session map, so pass the raw
+    # id (matching every other Camofox tool) rather than the resolved
+    # agent-browser session key.  The literal pre-scan above already ran.
+    if _is_camofox_mode():
+        return _camofox_eval(expression, task_id)
+
+    # ── Private-network guard (eval return-value path) ──────────────────────
+    # The literal pre-scan above closes the direct-fetch sub-path
+    # (`fetch('http://127.0.0.1/secret')`).  The post-eval page-URL recheck
+    # below closes the navigate-then-read sub-path (`location.href = '...'`
+    # then read the DOM) — eval returns arbitrary JS results directly, never
+    # touching snapshot/vision, so both sub-paths gate on the same condition.
+
     # --- Fast path: route through the supervisor's persistent CDP WS ---------
     # When a CDPSupervisor is alive for this task_id, ``Runtime.evaluate`` runs
     # on the already-connected WebSocket — zero subprocess startup cost vs
@@ -3744,7 +3571,7 @@ def _browser_eval(expression: str, task_id: Optional[str] = None) -> str:
     # subprocess path on any error so behaviour is unchanged when no
     # supervisor is running (e.g. plain agent-browser without a CDP backend).
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY
+        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         supervisor = SUPERVISOR_REGISTRY.get(effective_task_id)
         if supervisor is not None:
             sup_result = supervisor.evaluate_runtime(expression)
@@ -3774,7 +3601,7 @@ def _browser_eval(expression: str, task_id: Optional[str] = None) -> str:
                         }, ensure_ascii=False)
                 response = {
                     "success": True,
-                    "result": parsed,
+                    "result": _redact_browser_output(parsed),
                     "result_type": type(parsed).__name__,
                     "method": "cdp_supervisor",
                 }
@@ -3844,7 +3671,7 @@ def _browser_eval(expression: str, task_id: Optional[str] = None) -> str:
 
     response = {
         "success": True,
-        "result": parsed,
+        "result": _redact_browser_output(parsed),
         "result_type": type(parsed).__name__,
     }
     # Post-eval page-URL recheck: if this (or a prior) eval navigated the page
@@ -3863,13 +3690,39 @@ def _browser_eval(expression: str, task_id: Optional[str] = None) -> str:
     return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False, default=str)
 
 
+def _camofox_current_page_private_url(tab_id: str, user_id: str) -> Optional[str]:
+    """Return the Camofox page URL when it targets a private/internal address.
+
+    Camofox analogue of ``_current_page_private_url`` (evaluate endpoint instead
+    of the agent-browser CLI).  Returns ``None`` when the page is public, the URL
+    can't be determined, or the probe errors (fail-open on probe failure,
+    matching the snapshot/vision guards — do not change to fail-closed without
+    also changing the sibling).
+    """
+    try:
+        from tools.browser_camofox import _post
+
+        data = _post(
+            f"/tabs/{tab_id}/evaluate",
+            body={"expression": "window.location.href", "userId": user_id},
+        )
+        current_url = str(data.get("result") if isinstance(data, dict) else data or "")
+        current_url = current_url.strip().strip('"').strip("'")
+        if current_url and (_is_always_blocked_url(current_url) or not _is_safe_url(current_url)):
+            return current_url
+    except Exception as exc:
+        logger.debug("_camofox_current_page_private_url: probe failed (%s)", exc)
+    return None
+
+
 def _camofox_eval(expression: str, task_id: Optional[str] = None) -> str:
-    """Evaluate JS via Camofox's /tabs/{tab_id}/eval endpoint (if available)."""
+    """Evaluate JS via Camofox's /tabs/{tab_id}/evaluate endpoint (if available)."""
     from tools.browser_camofox import _ensure_tab, _post
     try:
         tab_info = _ensure_tab(task_id or "default")
         tab_id = tab_info.get("tab_id") or tab_info.get("id")
-        resp = _post(f"/tabs/{tab_id}/evaluate", body={"expression": expression, "userId": tab_info["user_id"]})
+        user_id = tab_info["user_id"]
+        resp = _post(f"/tabs/{tab_id}/evaluate", body={"expression": expression, "userId": user_id})
 
         # Camofox returns the result in a JSON envelope
         raw_result = resp.get("result") if isinstance(resp, dict) else resp
@@ -3880,9 +3733,21 @@ def _camofox_eval(expression: str, task_id: Optional[str] = None) -> str:
             except (json.JSONDecodeError, ValueError):
                 pass
 
+        if _eval_ssrf_guard_active(task_id or "default"):
+            _blocked_url = _camofox_current_page_private_url(tab_id, user_id)
+            if _blocked_url:
+                return json.dumps({
+                    "success": False,
+                    "error": (
+                        "Blocked: page URL targets a private or internal address "
+                        f"({_blocked_url}). This may have been caused by a "
+                        "JavaScript navigation via browser_console."
+                    ),
+                }, ensure_ascii=False)
+
         return json.dumps({
             "success": True,
-            "result": parsed,
+            "result": _redact_browser_output(parsed),
             "result_type": type(parsed).__name__,
         }, ensure_ascii=False, default=str)
     except Exception as e:
@@ -4000,7 +3865,7 @@ def browser_get_images(task_id: Optional[str] = None) -> str:
 
             response = {
                 "success": True,
-                "images": images,
+                "images": _redact_browser_output(images),
                 "count": len(images)
             }
             return json.dumps(_copy_fallback_warning(response, result), ensure_ascii=False)
@@ -4174,11 +4039,8 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
             }
             return json.dumps(_copy_fallback_warning(error_response, result), ensure_ascii=False)
 
-        result_data = result.get("data")
-        if not isinstance(result_data, dict):
-            result_data = {}
-        actual_screenshot_path = result_data.get("path")
-        if isinstance(actual_screenshot_path, str) and actual_screenshot_path:
+        actual_screenshot_path = result.get("data", {}).get("path")
+        if actual_screenshot_path:
             screenshot_path = Path(actual_screenshot_path)
 
         # Check if screenshot file was created
@@ -4210,19 +4072,18 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
         )
 
         if _should_use_native_vision_fast_path():
-            native_result = cast(Dict[str, Any], _build_native_vision_tool_result(
+            native_result = _build_native_vision_tool_result(
                 image_url=str(screenshot_path),
                 question=question,
                 image_data_url=data_url,
                 image_size_bytes=len(_screenshot_bytes),
-            ))
-            meta = cast(Dict[str, Any], native_result.setdefault("meta", {}))
+            )
+            meta = native_result.setdefault("meta", {})
             meta["screenshot_path"] = str(screenshot_path)
             if _lp_fallback_warning:
                 meta["fallback_warning"] = _lp_fallback_warning
-            annotations = result_data.get("annotations")
-            if annotate and annotations:
-                meta["annotations"] = annotations
+            if annotate and result.get("data", {}).get("annotations"):
+                meta["annotations"] = result["data"]["annotations"]
             native_result["text_summary"] = (
                 f"{native_result.get('text_summary', '')} "
                 f"Screenshot path: {screenshot_path}"
@@ -4261,16 +4122,14 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
         except Exception:
             pass
 
-        vision_image_url: Dict[str, str] = {"url": data_url}
-        vision_image: Dict[str, Any] = {"type": "image_url", "image_url": vision_image_url}
-        call_kwargs: Dict[str, Any] = {
+        call_kwargs = {
             "task": "vision",
             "messages": [
                 {
                     "role": "user",
                     "content": [
                         {"type": "text", "text": vision_prompt},
-                        vision_image,
+                        {"type": "image_url", "image_url": {"url": data_url}},
                     ],
                 }
             ],
@@ -4282,7 +4141,7 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
             call_kwargs["model"] = vision_model
         # Try full-size screenshot; on size-related rejection, downscale and retry.
         try:
-            response = call_llm(**cast(Any, call_kwargs))
+            response = call_llm(**call_kwargs)
         except Exception as _api_err:
             from tools.vision_tools import (
                 _is_image_size_error, _resize_image_for_vision, _RESIZE_TARGET_BYTES,
@@ -4297,8 +4156,8 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
                 )
                 data_url = _resize_image_for_vision(
                     screenshot_path, mime_type="image/png")
-                vision_image_url["url"] = data_url
-                response = call_llm(**cast(Any, call_kwargs))
+                call_kwargs["messages"][0]["content"][1]["image_url"]["url"] = data_url
+                response = call_llm(**call_kwargs)
             else:
                 raise
 
@@ -4306,16 +4165,15 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
         # Redact secrets the vision LLM may have read from the screenshot.
         from agent.redact import redact_sensitive_text
         analysis = redact_sensitive_text(analysis)
-        response_data: Dict[str, Any] = {
+        response_data = {
             "success": True,
             "analysis": analysis or "Vision analysis returned no content.",
             "screenshot_path": str(screenshot_path),
         }
         _copy_fallback_warning(response_data, result)
         # Include annotation data if annotated screenshot was taken
-        annotations = result_data.get("annotations")
-        if annotate and annotations:
-            response_data["annotations"] = annotations
+        if annotate and result.get("data", {}).get("annotations"):
+            response_data["annotations"] = result["data"]["annotations"]
         return json.dumps(response_data, ensure_ascii=False)
 
     except Exception as e:
@@ -4413,9 +4271,14 @@ def cleanup_browser(task_id: Optional[str] = None) -> None:
     for session_key in session_keys:
         _cleanup_single_browser_session(session_key)
 
-    # Drop the last-active pointer only when the bare task is being cleaned
-    # (i.e. not when we're only reaping a sidecar mid-task).
-    if not _is_local_sidecar_key(task_id):
+    # Drop stale last-active ownership. Cleaning a bare task drops its binding;
+    # cleaning a sidecar drops the binding only if that sidecar was still the
+    # recorded owner. This prevents a later click/snapshot from resurrecting a
+    # cleaned sidecar on about:blank while preserving a primary-session binding.
+    if _is_local_sidecar_key(task_id):
+        if _last_active_session_key.get(bare_task_id) == task_id:
+            _last_active_session_key.pop(bare_task_id, None)
+    else:
         _last_active_session_key.pop(bare_task_id, None)
 
 
@@ -4474,11 +4337,6 @@ def _cleanup_single_browser_session(task_id: str) -> None:
                 except Exception as e:
                     logger.warning("Could not close cloud browser session: %s", e)
 
-        # Local snap-CDP sidecar: agent-browser connects via --cdp and has no
-        # daemon PID to reap, so terminate the Chromium process we launched
-        # ourselves and remove its ephemeral profile.
-        _cleanup_local_cdp_sidecar_session(session_info, task_id=task_id)
-
         # Kill the daemon process and clean up socket directory
         session_name = session_info.get("session_name", "")
         if session_name:
@@ -4514,7 +4372,7 @@ def cleanup_all_browsers() -> None:
 
     # Tear down CDP supervisors for all tasks so background threads exit.
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY
+        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         SUPERVISOR_REGISTRY.stop_all()
     except Exception:
         pass
