@@ -48,6 +48,36 @@ from hermes_time import now as _hermes_now
 logger = logging.getLogger(__name__)
 
 
+def _structured_cron_failure_reason(text: str) -> str | None:
+    """Extract one safe reason from a JSON-emitting script failure."""
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        payload = json.loads(text[start : end + 1])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    candidates: list[Any] = [payload.get("error"), payload.get("alert"), payload.get("message")]
+    errors = payload.get("errors")
+    if isinstance(errors, list) and errors:
+        candidates.append(errors[0])
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            reason = candidate.strip()
+            if reason == "legacy personal-ai-native SQLite changed after Postgres cutover":
+                return "이전 SQLite 파일에서 예상하지 못한 변경이 감지됐습니다."
+            return reason
+    if int(payload.get("error_count") or 0) > 0:
+        return f"처리 오류가 {min(int(payload['error_count']), 99)}건 발생했습니다."
+    if payload.get("ok") is False:
+        return "작업이 안전 검증을 통과하지 못했습니다."
+    return None
+
+
 def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     """Return a compact, action-oriented failure message for chat delivery.
 
@@ -70,6 +100,7 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
         reason = "Gateway 재시작으로 실행이 중단됐습니다."
     else:
         exit_match = re.search(r"Script exited with code\s+(-?\d+)", text, re.IGNORECASE)
+        structured_reason = _structured_cron_failure_reason(text)
         lines = []
         for line in text[:4000].splitlines():
             line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line).strip()
@@ -79,7 +110,7 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
                 continue
             lines.append(line)
 
-        cleaned = lines[0] if lines else text[:500]
+        cleaned = structured_reason or (lines[0] if lines else text[:500])
         cleaned = re.sub(
             r"^(RuntimeError|Exception|ValueError|HTTPStatusError):\s*",
             "",
@@ -88,7 +119,7 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
         # Do not expose server-local paths in chat. The complete value remains
         # available in the saved cron output for diagnosis.
         cleaned = re.sub(r"(?<![\w:])(?:~|/)[^\s,;]+", "[내부 경로]", cleaned)
-        cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
         if len(cleaned) > 160:
             cleaned = cleaned[:157].rstrip() + "..."
         if not cleaned:

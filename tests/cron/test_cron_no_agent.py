@@ -261,38 +261,33 @@ def test_run_job_no_agent_script_failure_delivers_error(hermes_env):
     assert "Cron watchdog" in final_response  # alert header
 
 
-def test_cron_failure_delivery_is_compact_and_action_oriented():
-    """Chat gets a bounded summary while raw paths stay out of the message."""
+def test_cron_failure_delivery_summarizes_structured_json_without_paths():
     from cron.scheduler import _summarize_cron_failure_for_delivery
 
     message = _summarize_cron_failure_for_delivery(
-        {"name": "Obsidian ↔ OneDrive 동기화"},
+        {"name": "기존 SQLite 쓰기 감시"},
         (
-            "Script exited with code 7\nstdout:\n"
-            "Obsidian 동기화에 실패했습니다: /home/ubuntu/private/vault\n"
-            + "provider retry detail " * 100
+            "Script exited with code 2\nstdout:\n"
+            '{"ok": false, "alert": "legacy personal-ai-native SQLite changed after Postgres cutover", '
+            '"sqlitePath": "/home/ubuntu/private/legacy.db"}'
         ),
     )
 
-    assert message.startswith("⚠️ 자동화 오류 · Obsidian ↔ OneDrive 동기화")
-    assert "- 원인: 종료 코드 7 · Obsidian 동기화에 실패했습니다:" in message
-    assert "[내부 경로]" in message
+    assert "이전 SQLite 파일에서 예상하지 못한 변경이 감지됐습니다." in message
     assert "/home/ubuntu" not in message
-    assert "- 영향:" in message
-    assert "- 다음:" in message
-    assert len(message) < 500
+    assert "{" not in message
 
 
-def test_cron_failure_delivery_translates_common_provider_failures():
+def test_cron_failure_delivery_summarizes_generic_json_error_count():
     from cron.scheduler import _summarize_cron_failure_for_delivery
 
     message = _summarize_cron_failure_for_delivery(
-        {"name": "주간 리포트"},
-        "HTTP 429: weekly usage limit reached; fallback unavailable",
+        {"name": "L4 로컬 실행기"},
+        'Script exited with code 1\nstdout:\n{"ok": false, "error_count": 3}',
     )
 
-    assert "AI 제공자 요청 한도를 초과했습니다." in message
-    assert "fallback" not in message.lower()
+    assert "처리 오류가 3건 발생했습니다." in message
+    assert "error_count" not in message
 
 
 def test_run_job_no_agent_never_invokes_aiagent(hermes_env):
