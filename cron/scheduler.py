@@ -49,56 +49,61 @@ logger = logging.getLogger(__name__)
 
 
 def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
-    """Return a compact one-line failure message for chat delivery.
+    """Return a compact, action-oriented failure message for chat delivery.
 
-    Full details stay in the cron output directory and the logs. Chat should
-    show the operator what broke without dumping provider JSON, retry noise, or
-    stack traces into the delivery channel.
+    Full output remains in the cron run document. The delivery channel gets a
+    bounded summary only, so paths, provider payloads, and stack traces do not
+    become user-facing alert noise.
     """
-    job_name = job.get("name") or job.get("id") or "cron job"
-    text = (error or "unknown error").strip()
+    job_name = str(job.get("name") or job.get("id") or "예약 작업").strip()
+    job_name = re.sub(r"\s+", " ", job_name)[:80]
+    text = (error or "").strip()
     lower = text.lower()
 
-    # Provider/API failures are the common noisy path. Keep these short.
-    if "429" in text or "rate limit" in lower or "usage limit" in lower:
-        reason = "rate limit"
-        if "weekly usage limit" in lower:
-            reason = "weekly usage limit"
-        elif "quota" in lower:
-            reason = "quota limit"
-        return (
-            f"⚠️ Cron '{job_name}' failed: provider {reason}. "
-            "Fallback chain was exhausted or unavailable. "
-            "Full details saved in cron output."
-        )
+    if "429" in text or "rate limit" in lower or "usage limit" in lower or "quota" in lower:
+        reason = "AI 제공자 요청 한도를 초과했습니다."
+    elif "readtimeout" in lower or "timed out" in lower or "timeout" in lower:
+        reason = "실행 제한 시간을 초과했습니다."
+    elif re.search(r"authenticat|authoriz", lower) or re.search(r"\b(401|403)\b", text):
+        reason = "연결 인증에 실패했습니다."
+    elif "gateway shutdown" in lower or "interrupted" in lower:
+        reason = "Gateway 재시작으로 실행이 중단됐습니다."
+    else:
+        exit_match = re.search(r"Script exited with code\s+(-?\d+)", text, re.IGNORECASE)
+        lines = []
+        for line in text[:4000].splitlines():
+            line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line).strip()
+            if not line or re.fullmatch(r"(?:stdout|stderr):?", line, re.IGNORECASE):
+                continue
+            if re.match(r"Script exited with code\s+-?\d+", line, re.IGNORECASE):
+                continue
+            lines.append(line)
 
-    if "readtimeout" in lower or "timed out" in lower or "timeout" in lower:
-        return (
-            f"⚠️ Cron '{job_name}' failed: provider timeout. "
-            "Fallback chain was exhausted or unavailable. "
-            "Full details saved in cron output."
+        cleaned = lines[0] if lines else text[:500]
+        cleaned = re.sub(
+            r"^(RuntimeError|Exception|ValueError|HTTPStatusError):\s*",
+            "",
+            cleaned,
         )
+        # Do not expose server-local paths in chat. The complete value remains
+        # available in the saved cron output for diagnosis.
+        cleaned = re.sub(r"(?<![\w:])(?:~|/)[^\s,;]+", "[내부 경로]", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+        if len(cleaned) > 160:
+            cleaned = cleaned[:157].rstrip() + "..."
+        if not cleaned:
+            cleaned = "원인을 요약하지 못했습니다."
+        if exit_match:
+            reason = f"종료 코드 {exit_match.group(1)} · {cleaned}"
+        else:
+            reason = cleaned
 
-    # Match authentication/authorization wording at a word boundary and the
-    # 401/403 status codes as whole tokens, so "oauth", "4015" and similar do
-    # not trip a misleading auth message.
-    if re.search(r"authenticat|authoriz", lower) or re.search(r"\b(401|403)\b", text):
-        return (
-            f"⚠️ Cron '{job_name}' failed: provider authentication error. "
-            "Full details saved in cron output."
-        )
-
-    # Strip common exception wrappers and collapse provider payloads. Bound
-    # the input first so a multi-KB provider blob cannot slow the
-    # substitutions.
-    cleaned = re.sub(
-        r"^(RuntimeError|Exception|ValueError|HTTPStatusError):\s*",
-        "", text[:2000],
+    return (
+        f"⚠️ 자동화 오류 · {job_name}\n"
+        f"- 원인: {reason}\n"
+        "- 영향: 이번 예약 실행은 완료되지 않았습니다.\n"
+        "- 다음: 상세 로그를 저장했습니다. 다음 예약에서 다시 시도합니다."
     )
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if len(cleaned) > 180:
-        cleaned = cleaned[:177].rstrip() + "..."
-    return f"⚠️ Cron '{job_name}' failed: {cleaned}"
 
 
 class CronPromptInjectionBlocked(Exception):
