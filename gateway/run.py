@@ -21307,6 +21307,47 @@ async def _await_thread_exit(
     return not thread.is_alive()
 
 
+def _start_configured_memory_monitor() -> bool:
+    """Start the optional gateway memory monitor from config.yaml."""
+    try:
+        from hermes_cli.config import read_raw_config
+
+        raw_config = read_raw_config()
+        if not bool(
+            cfg_get(
+                raw_config,
+                "logging",
+                "memory_monitor",
+                "enabled",
+                default=False,
+            )
+        ):
+            return False
+        interval = float(
+            cfg_get(
+                raw_config,
+                "logging",
+                "memory_monitor",
+                "interval_seconds",
+                default=300.0,
+            )
+            or 300.0
+        )
+        if interval <= 0:
+            logger.warning(
+                "[MEMORY] Invalid logging.memory_monitor.interval_seconds=%s; "
+                "using 300 seconds",
+                interval,
+            )
+            interval = 300.0
+        from gateway.memory_monitor import start_memory_monitoring
+
+        return start_memory_monitoring(interval_seconds=interval)
+    except Exception as exc:
+        logger.warning("[MEMORY] Could not start memory monitoring: %s", exc)
+        return False
+
+
 async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = False, verbosity: Optional[int] = 0) -> bool:
     """
     Start the gateway and run until interrupted.
@@ -21476,6 +21517,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     # Idempotent, so repeated calls from AIAgent.__init__ won't duplicate.
     from hermes_logging import setup_logging, _safe_stderr
     setup_logging(hermes_home=_hermes_home, mode="gateway")
+    _start_configured_memory_monitor()
 
     # Startup security posture audit — warn-on-load, never blocks. Surfaces
     # root / weak-SSH / ephemeral-container / unauthenticated-listener posture
@@ -21950,6 +21992,14 @@ def _exit_after_graceful_shutdown(exit_code: int) -> None:
     ``drain_log_queue``) or lose the last log lines (including the shutdown
     reason on the early-exit paths). Stdio is flushed too.
     """
+    # os._exit bypasses atexit, so stop the monitor explicitly. This emits the
+    # final snapshot before the bounded logging-queue drain below.
+    try:
+        from gateway.memory_monitor import stop_memory_monitoring
+        stop_memory_monitoring(timeout=2.0)
+    except Exception:
+        pass
+
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()

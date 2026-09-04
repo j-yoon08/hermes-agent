@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import time
+from unittest.mock import patch
 
 import pytest
 
@@ -48,6 +49,32 @@ def test_log_memory_usage_with_prefix(caplog):
     mm.log_memory_usage(prefix="baseline")
     msg = caplog.records[-1].getMessage()
     assert "[MEMORY] baseline " in msg
+
+
+def test_cgroup_v2_breakdown_is_logged(caplog, monkeypatch, tmp_path):
+    cgroup_root = tmp_path / "cgroup"
+    service_dir = cgroup_root / "user.slice" / "hermes.service"
+    service_dir.mkdir(parents=True)
+    proc_cgroup = tmp_path / "self.cgroup"
+    proc_cgroup.write_text("0::/user.slice/hermes.service\n", encoding="utf-8")
+    (service_dir / "memory.current").write_text(
+        str(200 * 1024 * 1024), encoding="utf-8"
+    )
+    (service_dir / "memory.stat").write_text(
+        "anon 104857600\nfile 52428800\nkernel 10485760\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(mm, "_PROC_SELF_CGROUP", proc_cgroup)
+    monkeypatch.setattr(mm, "_CGROUP_ROOT", cgroup_root)
+    caplog.set_level(logging.INFO, logger="gateway.memory_monitor")
+
+    mm.log_memory_usage(prefix="baseline")
+
+    msg = caplog.records[-1].getMessage()
+    assert "cgroup_current=200MB" in msg
+    assert "cgroup_anon=100MB" in msg
+    assert "cgroup_file=50MB" in msg
+    assert "cgroup_kernel=10MB" in msg
 
 
 def test_start_logs_baseline_and_returns_true(caplog):
@@ -120,3 +147,23 @@ def test_unavailable_rss_warns_and_does_not_start(caplog, monkeypatch):
     assert started is False
     assert mm.is_running() is False
     assert any("Memory monitoring unavailable" in r.getMessage() for r in caplog.records)
+
+
+def test_gateway_starts_monitor_from_config():
+    from gateway import run as gateway_run
+
+    config = {
+        "logging": {
+            "memory_monitor": {
+                "enabled": True,
+                "interval_seconds": 123,
+            }
+        }
+    }
+    with (
+        patch("hermes_cli.config.read_raw_config", return_value=config),
+        patch.object(mm, "start_memory_monitoring", return_value=True) as start,
+    ):
+        assert gateway_run._start_configured_memory_monitor() is True
+
+    start.assert_called_once_with(interval_seconds=123.0)

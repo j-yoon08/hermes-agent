@@ -560,8 +560,43 @@ class SlackAdapter(BasePlatformAdapter):
                 return
 
             logger.warning("[Slack] Socket Mode unhealthy (%s); reconnecting", reason)
-            await self._stop_socket_mode_handler()
 
+            # A live AsyncSocketModeHandler owns background processor/monitor
+            # tasks and a shared aiohttp ClientSession.  Calling close_async()
+            # marks that client closed and permanently closes the session.  A
+            # reconnect racing with those tasks can then loop on
+            # ``RuntimeError: Session is closed``.  Let the Slack SDK perform
+            # its lock-protected endpoint rotation while the handler is live;
+            # only rebuild a handler whose task/session is already unusable.
+            handler = self._handler
+            task = self._socket_mode_task
+            client = getattr(handler, "client", None)
+            session = getattr(client, "aiohttp_client_session", None)
+            reconnect = getattr(client, "connect_to_new_endpoint", None)
+            can_reconnect_in_place = (
+                handler is not None
+                and task is not None
+                and not task.done()
+                and client is not None
+                and not bool(getattr(client, "closed", False))
+                and not bool(getattr(session, "closed", False))
+                and callable(reconnect)
+            )
+
+            if can_reconnect_in_place:
+                try:
+                    await reconnect(force=True)
+                    logger.info("[Slack] Socket Mode endpoint reconnected in place")
+                    return
+                except Exception as exc:
+                    logger.warning(
+                        "[Slack] In-place Socket Mode reconnect failed; "
+                        "rebuilding handler: %s",
+                        exc,
+                        exc_info=True,
+                    )
+
+            await self._stop_socket_mode_handler()
             try:
                 self._start_socket_mode_handler()
             except Exception as exc:  # pragma: no cover - defensive logging

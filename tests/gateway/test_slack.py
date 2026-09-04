@@ -376,6 +376,15 @@ class TestSlackSocketWatchdog:
                 self.client = MagicMock()
                 self.client.proxy = proxy
                 self.client.is_connected = lambda: True
+                self.client.closed = False
+                self.client.aiohttp_client_session = MagicMock(closed=False)
+
+                async def _connect_to_new_endpoint(*, force=False):
+                    self.client.is_connected = lambda: True
+
+                self.client.connect_to_new_endpoint = AsyncMock(
+                    side_effect=_connect_to_new_endpoint
+                )
                 self._start_event = asyncio.Event()
                 self.closed = False
                 self.start_calls = 0
@@ -475,13 +484,40 @@ class TestSlackSocketWatchdog:
                 instances[0].client.is_connected = lambda: False
 
                 for _ in range(40):
-                    if len(instances) >= 2:
+                    if instances[0].client.connect_to_new_endpoint.await_count:
                         break
                     await asyncio.sleep(0.01)
 
-                assert len(instances) >= 2, "watchdog did not heal dead transport"
-                assert instances[0].closed is True
-                assert adapter._handler is instances[-1]
+                instances[0].client.connect_to_new_endpoint.assert_awaited_once_with(
+                    force=True
+                )
+                assert len(instances) == 1
+                assert instances[0].closed is False
+                assert adapter._handler is instances[0]
+            finally:
+                await adapter.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_reconnect_rebuilds_handler_when_client_session_is_closed(self):
+        adapter = SlackAdapter(PlatformConfig(enabled=True, token="xoxb-fake"))
+        adapter._socket_watchdog_interval_s = 9999
+        factory, instances = self._make_fake_handler_factory()
+
+        with contextlib.ExitStack() as stack:
+            for p in self._patch_stack(factory):
+                stack.enter_context(p)
+
+            try:
+                assert await adapter.connect() is True
+                first = instances[0]
+                first.client.aiohttp_client_session.closed = True
+
+                await adapter._restart_socket_mode("closed client session")
+
+                assert len(instances) == 2
+                assert first.closed is True
+                first.client.connect_to_new_endpoint.assert_not_awaited()
+                assert adapter._handler is instances[1]
             finally:
                 await adapter.disconnect()
 
@@ -648,18 +684,16 @@ class TestSlackSocketWatchdog:
 
             try:
                 assert await adapter.connect() is True
-                baseline = len(instances)
+                handler = instances[0]
 
                 await asyncio.gather(
                     adapter._restart_socket_mode("watchdog"),
                     adapter._restart_socket_mode("done-callback"),
                 )
 
-                new_handlers = len(instances) - baseline
-                assert new_handlers >= 1
-                assert (
-                    new_handlers <= 2
-                ), f"reconnect lock failed: {new_handlers} new handlers"
+                assert len(instances) == 1
+                assert handler.closed is False
+                assert handler.client.connect_to_new_endpoint.await_count == 2
             finally:
                 await adapter.disconnect()
 

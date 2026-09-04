@@ -36,11 +36,14 @@ import os
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger(__name__)
 
 _BYTES_TO_MB = 1024 * 1024
+_PROC_SELF_CGROUP = Path("/proc/self/cgroup")
+_CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 _monitor_thread: Optional[threading.Thread] = None
 _stop_event: Optional[threading.Event] = None
@@ -80,6 +83,45 @@ def _get_rss_mb() -> Optional[int]:
         return None
 
 
+def _get_cgroup_v2_memory_mb() -> dict[str, int]:
+    """Return cgroup-v2 memory components in MB when available.
+
+    A systemd service's ``memory.current`` includes the gateway and any child
+    processes in its cgroup, which is the number operators see in
+    ``systemctl status``. ``memory.stat`` separates anonymous Python heap from
+    file cache and kernel memory so growth can be classified cheaply.
+    """
+    try:
+        relative_path = None
+        for raw_line in _PROC_SELF_CGROUP.read_text(encoding="utf-8").splitlines():
+            hierarchy_id, controllers, path = raw_line.split(":", 2)
+            if hierarchy_id == "0" and controllers == "":
+                relative_path = path
+                break
+        if relative_path is None:
+            return {}
+
+        cgroup_dir = _CGROUP_ROOT / relative_path.lstrip("/")
+        current = int(
+            (cgroup_dir / "memory.current").read_text(encoding="utf-8").strip()
+        )
+        stats: dict[str, int] = {}
+        for raw_line in (cgroup_dir / "memory.stat").read_text(
+            encoding="utf-8"
+        ).splitlines():
+            key, value = raw_line.split(None, 1)
+            if key in {"anon", "file", "kernel"}:
+                stats[key] = int(value)
+
+        result = {"current": int(current / _BYTES_TO_MB)}
+        result.update(
+            {key: int(value / _BYTES_TO_MB) for key, value in stats.items()}
+        )
+        return result
+    except (OSError, ValueError):
+        return {}
+
+
 def log_memory_usage(prefix: str = "") -> None:
     """Log current memory usage in a grep-friendly ``[MEMORY] ...`` line.
 
@@ -105,21 +147,27 @@ def log_memory_usage(prefix: str = "") -> None:
         thread_count = threading.active_count()
     except Exception:
         thread_count = 0
+    cgroup = _get_cgroup_v2_memory_mb()
+    cgroup_fields = "".join(
+        f" cgroup_{key}={value}MB" for key, value in cgroup.items()
+    )
 
     tag = f"{prefix} " if prefix else ""
     if rss is None:
         logger.info(
-            "[MEMORY] %srss=unavailable gc=%s threads=%d uptime=%ds",
+            "[MEMORY] %srss=unavailable%s gc=%s threads=%d uptime=%ds",
             tag,
+            cgroup_fields,
             gc_counts,
             thread_count,
             uptime,
         )
     else:
         logger.info(
-            "[MEMORY] %srss=%dMB gc=%s threads=%d uptime=%ds",
+            "[MEMORY] %srss=%dMB%s gc=%s threads=%d uptime=%ds",
             tag,
             rss,
+            cgroup_fields,
             gc_counts,
             thread_count,
             uptime,
