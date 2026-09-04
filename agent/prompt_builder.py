@@ -1668,16 +1668,14 @@ def build_skills_system_prompt(
 
         result = (
             "## Skills (mandatory)\n"
-            "Before replying, scan the skills below. If a skill matches or is even partially relevant "
-            "to your task, you MUST load it with skill_view(name) and follow its instructions. "
-            "Err on the side of loading — it is always better to have context you don't need "
-            "than to miss critical steps, pitfalls, or established workflows. "
-            "Skills contain specialized knowledge — API endpoints, tool-specific commands, "
-            "and proven workflows that outperform general-purpose approaches. Load the skill "
-            "even if you think you could handle the task with basic tools like web_search or terminal. "
-            "Skills also encode the user's preferred approach, conventions, and quality standards "
-            "for tasks like code review, planning, and testing — load them even for tasks you "
-            "already know how to do, because the skill defines how it should be done here.\n"
+            "Before replying, scan the skills below. If a skill clearly matches the task, "
+            "load it with skill_view(name) and follow its instructions. Start with the single "
+            "most specific skill, or the relevant umbrella skill when several overlap. Load "
+            "additional skills only when the first skill does not cover a required procedure, "
+            "safety boundary, or output contract. Do not load broad, review-only, or adjacent "
+            "skills based on vague overlap. Skills contain specialized knowledge — API endpoints, "
+            "tool-specific commands, proven workflows, and the user's established quality standards — "
+            "that outperform improvised approaches when the trigger genuinely matches.\n"
             "Whenever the user asks you to configure, set up, install, enable, disable, modify, "
             "or troubleshoot Hermes Agent itself — its CLI, config, models, providers, tools, "
             "skills, voice, gateway, plugins, or any feature — load the `hermes-agent` skill "
@@ -1692,7 +1690,7 @@ def build_skills_system_prompt(
             + "\n".join(index_lines) + "\n"
             "</available_skills>\n"
             "\n"
-            "Only proceed without loading a skill if genuinely none are relevant to the task."
+            "Proceed without loading a skill when no clear trigger matches the task."
             + hidden_note
         )
 

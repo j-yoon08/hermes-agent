@@ -3050,6 +3050,14 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
     configured_base_url = str(cfg.get("base_url") or "").strip() or None
     configured_api_key = str(cfg.get("api_key") or "").strip() or None
     configured_api_mode = str(cfg.get("api_mode") or "").strip().lower() or None
+    raw_output_cap = cfg.get("max_output_tokens")
+    configured_output_cap = (
+        raw_output_cap
+        if isinstance(raw_output_cap, int)
+        and not isinstance(raw_output_cap, bool)
+        and raw_output_cap > 0
+        else None
+    )
 
     # Native-SDK providers (Bedrock, Vertex, Google GenAI) speak their own
     # wire protocol — they cannot be reached via OpenAI chat_completions against
@@ -3105,6 +3113,7 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
             "base_url": configured_base_url,
             "api_key": api_key,
             "api_mode": api_mode,
+            "max_output_tokens": configured_output_cap,
         }
 
     if not configured_provider:
@@ -3116,7 +3125,7 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
             "api_key": None,
             "api_mode": None,
             "request_overrides": None,
-            "max_output_tokens": None,
+            "max_output_tokens": configured_output_cap,
         }
 
     # Provider is configured — resolve full credentials
@@ -3146,7 +3155,7 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
         "api_key": api_key,
         "api_mode": runtime.get("api_mode"),
         "request_overrides": dict(runtime.get("request_overrides") or {}),
-        "max_output_tokens": runtime.get("max_output_tokens"),
+        "max_output_tokens": configured_output_cap or runtime.get("max_output_tokens"),
         "command": runtime.get("command"),
         "args": list(runtime.get("args") or []),
     }

@@ -1097,7 +1097,21 @@ class TestDelegationCredentialResolution(unittest.TestCase):
         self.assertIsNone(creds["base_url"])
         self.assertIsNone(creds["api_key"])
 
+    def test_configured_output_cap_applies_without_provider_override(self):
+        parent = _make_mock_parent(depth=0)
+        cfg = {
+            "model": "google/gemini-3-flash-preview",
+            "provider": "",
+            "max_output_tokens": 8192,
+        }
+        creds = _resolve_delegation_credentials(cfg, parent)
+        self.assertEqual(creds["max_output_tokens"], 8192)
 
+    def test_invalid_configured_output_cap_is_ignored(self):
+        parent = _make_mock_parent(depth=0)
+        cfg = {"model": "", "provider": "", "max_output_tokens": -1}
+        creds = _resolve_delegation_credentials(cfg, parent)
+        self.assertIsNone(creds["max_output_tokens"])
 
     def test_direct_endpoint_uses_configured_base_url_and_api_key(self):
         parent = _make_mock_parent(depth=0)
@@ -1282,6 +1296,26 @@ class TestDelegationCredentialResolution(unittest.TestCase):
         )
         self.assertEqual(creds["request_overrides"], {"extra_body": {"store": False}})
         self.assertEqual(creds["max_output_tokens"], 3072)
+
+    @patch("hermes_cli.runtime_provider.resolve_runtime_provider")
+    def test_configured_output_cap_overrides_provider_default(self, mock_resolve):
+        mock_resolve.return_value = {
+            "provider": "openrouter",
+            "model": "deepseek/model",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key": "or-key",
+            "api_mode": "chat_completions",
+            "max_output_tokens": 32768,
+        }
+        creds = _resolve_delegation_credentials(
+            {
+                "model": "deepseek/model",
+                "provider": "openrouter",
+                "max_output_tokens": 8192,
+            },
+            _make_mock_parent(depth=0),
+        )
+        self.assertEqual(creds["max_output_tokens"], 8192)
 
     @patch("hermes_cli.runtime_provider.resolve_runtime_provider")
     def test_standard_provider_not_overwritten_by_configured_name(self, mock_resolve):

@@ -414,6 +414,10 @@ class TestBuildSkillsSystemPrompt:
         assert "python-debug" in result
         assert "Debug Python scripts" in result
         assert "available_skills" in result
+        assert "Start with the single most specific skill" in result
+        assert "Load additional skills only when" in result
+        assert "even partially relevant" not in result
+        assert "Err on the side of loading" not in result
 
     def test_deduplicates_skills(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
