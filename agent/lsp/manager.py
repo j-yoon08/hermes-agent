@@ -59,6 +59,7 @@ from agent.lsp.workspace import (
 logger = logging.getLogger("agent.lsp.manager")
 
 DEFAULT_IDLE_TIMEOUT = 600  # seconds; servers idle for >10min get reaped
+DEFAULT_IDLE_REAP_INTERVAL = 24 * 60 * 60  # sweep idle servers once per day
 
 
 class _BackgroundLoop:
@@ -155,6 +156,7 @@ class LSPService:
         init_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
         disabled_servers: Optional[List[str]] = None,
         idle_timeout: float = DEFAULT_IDLE_TIMEOUT,
+        idle_reap_interval: float = DEFAULT_IDLE_REAP_INTERVAL,
     ) -> None:
         self._enabled = enabled
         self._wait_mode = wait_mode if wait_mode in {"document", "full"} else "document"
@@ -165,10 +167,9 @@ class LSPService:
         self._init_overrides = init_overrides or {}
         self._disabled_servers = set(disabled_servers or [])
         self._idle_timeout = idle_timeout
+        self._idle_reap_interval = idle_reap_interval
 
         self._loop = _BackgroundLoop()
-        if self._enabled:
-            self._loop.start()
 
         # Per-(server_id, workspace_root) state
         self._clients: Dict[Tuple[str, str], LSPClient] = {}
@@ -182,6 +183,14 @@ class LSPService:
         # out anything in the baseline so the agent only sees errors
         # introduced by the current edit.
         self._delta_baseline: Dict[str, List[Dict[str, Any]]] = {}
+
+        self._idle_reaper_task: Optional[asyncio.Task] = None
+        if self._enabled:
+            self._loop.start()
+            try:
+                self._loop.run(self._start_idle_reaper_async(), timeout=2.0)
+            except Exception as e:  # noqa: BLE001
+                logger.debug("LSP idle reaper startup failed: %s", e)
 
     @classmethod
     def create_from_config(cls) -> Optional["LSPService"]:
@@ -420,6 +429,7 @@ class LSPService:
         # ``_clients`` with a half-initialized state.
         with self._state_lock:
             client = self._clients.pop(key, None)
+            self._last_used.pop(key, None)
         if client is not None:
             try:
                 # Fire-and-forget shutdown — give it a second to cleanup,
@@ -456,7 +466,8 @@ class LSPService:
         except Exception as e:  # noqa: BLE001
             logger.debug("snapshot open/wait failed: %s", e)
             return []
-        self._last_used[(client.server_id, client.workspace_root)] = time.time()
+        with self._state_lock:
+            self._last_used[(client.server_id, client.workspace_root)] = time.time()
         return list(client.diagnostics_for(file_path))
 
     async def _open_and_wait_async(self, file_path: str) -> List[Dict[str, Any]]:
@@ -470,7 +481,8 @@ class LSPService:
         except Exception as e:  # noqa: BLE001
             logger.debug("open/wait failed for %s: %s", file_path, e)
             return []
-        self._last_used[(client.server_id, client.workspace_root)] = time.time()
+        with self._state_lock:
+            self._last_used[(client.server_id, client.workspace_root)] = time.time()
         return list(client.diagnostics_for(file_path))
 
     async def _current_diags_async(self, file_path: str) -> List[Dict[str, Any]]:
@@ -558,7 +570,7 @@ class LSPService:
                 return None
             with self._state_lock:
                 self._clients[key] = client
-            self._last_used[key] = time.time()
+                self._last_used[key] = time.time()
             eventlog.log_active(srv.server_id, per_server_root)
             spawn_future.set_result(client)
             return client
@@ -566,7 +578,63 @@ class LSPService:
             with self._state_lock:
                 self._spawning.pop(key, None)
 
+    async def _start_idle_reaper_async(self) -> None:
+        """Start the process-wide idle-client maintenance task."""
+        if self._idle_reaper_task is not None:
+            return
+        self._idle_reaper_task = asyncio.create_task(
+            self._idle_reaper_loop(),
+            name="hermes-lsp-idle-reaper",
+        )
+
+    async def _idle_reaper_loop(self) -> None:
+        """Sweep language servers on the configured maintenance cadence."""
+        while True:
+            try:
+                await asyncio.sleep(self._idle_reap_interval)
+                await self._reap_idle_clients_async()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                # Maintenance must never take down the LSP service.  Retry on
+                # the next daily tick after logging the unexpected failure.
+                logger.debug("LSP idle reaper failed: %s", e)
+
+    async def _reap_idle_clients_async(self, *, now: Optional[float] = None) -> int:
+        """Shut down clients unused for longer than ``_idle_timeout``."""
+        current_time = time.time() if now is None else now
+        cutoff = current_time - self._idle_timeout
+        stale_clients: List[LSPClient] = []
+
+        with self._state_lock:
+            stale_keys = [
+                key
+                for key in self._clients
+                if key in self._last_used and self._last_used[key] < cutoff
+            ]
+            for key in stale_keys:
+                client = self._clients.pop(key, None)
+                self._last_used.pop(key, None)
+                if client is not None:
+                    stale_clients.append(client)
+
+        if not stale_clients:
+            return 0
+
+        await asyncio.gather(
+            *(client.shutdown() for client in stale_clients),
+            return_exceptions=True,
+        )
+        logger.info("Reaped %d idle LSP client(s)", len(stale_clients))
+        return len(stale_clients)
+
     async def _shutdown_async(self) -> None:
+        reaper_task = self._idle_reaper_task
+        self._idle_reaper_task = None
+        if reaper_task is not None and reaper_task is not asyncio.current_task():
+            reaper_task.cancel()
+            await asyncio.gather(reaper_task, return_exceptions=True)
+
         with self._state_lock:
             clients = list(self._clients.values())
             self._clients.clear()

@@ -530,8 +530,10 @@ def show_status(args):
             with open(jobs_file, encoding="utf-8") as f:
                 data = json.load(f)
                 jobs = data.get("jobs", [])
-                enabled_jobs = [j for j in jobs if j.get("enabled", True)]
-                print(f"  Jobs:         {len(enabled_jobs)} active, {len(jobs)} total")
+                from cron.jobs import is_job_active
+
+                active_jobs = [job for job in jobs if is_job_active(job)]
+                print(f"  Jobs:         {len(active_jobs)} active, {len(jobs)} total")
         except Exception:
             print("  Jobs:         (error reading jobs file)")
     else:

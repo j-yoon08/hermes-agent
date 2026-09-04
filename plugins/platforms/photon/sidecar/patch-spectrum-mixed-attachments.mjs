@@ -1,13 +1,12 @@
 #!/usr/bin/env node
-// Patch spectrum-ts' iMessage inbound mapper until upstream preserves mixed
-// text + attachment Apple events. The mapper returns only
-// buildAttachmentMessage(...) whenever attachments are present, which drops
-// `message.content.text` before Hermes can see it. We rewrite the two inbound
-// mappers — `rebuildFromAppleMessage` (used by `space.getMessage`) and
-// `toInboundMessages` (used by the live stream) — so a bubble carrying both
-// text and attachment(s) surfaces as a group whose first child is the typed
-// text. Paths with no text are rewritten to byte-identical behavior, so only
-// mixed text+attachment messages change shape.
+// Compatibility guard for spectrum-ts' iMessage mixed text + attachment
+// mapper. Spectrum 8.1.1 fixed the loss upstream by routing both historical
+// rebuilds and live events through `buildUnwrappedContentMessage()` and
+// `toOrderedParts(message.content.text, attachments)`. For older 8.x builds,
+// the mapper returns only buildAttachmentMessage(...) whenever attachments
+// are present, which drops `message.content.text` before Hermes can see it.
+// We rewrite those older mappers so a mixed bubble surfaces as a group whose
+// first child is the typed text. Paths with no text remain byte-identical.
 //
 // Since spectrum-ts 5.x split the SDK into scoped packages, the iMessage mapper
 // lives in `@spectrum-ts/imessage/dist/index.js` (it used to be a chunk under
@@ -147,6 +146,22 @@ export function patchSpectrumTs(root = scriptDir()) {
     if (!original.includes("const toInboundMessages = async") ||
         !original.includes("const rebuildFromAppleMessage = async")) {
       continue;
+    }
+    // spectrum-ts >=8.1.1 preserves mixed content upstream. Accept that
+    // implementation as-is instead of trying to apply anchors for the older
+    // mapper shape. Keeping this explicit makes a future unrelated reshaping
+    // fail loudly rather than silently skipping the compatibility check.
+    if (
+      original.includes("const buildUnwrappedContentMessage = async") &&
+      original.includes(
+        "const parts = toOrderedParts(message.content.text, attachments);"
+      )
+    ) {
+      return {
+        patched: false,
+        file,
+        reason: "upstream preserves ordered mixed content",
+      };
     }
     let patched = original;
     patched = patchRebuild(patched);

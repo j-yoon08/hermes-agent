@@ -327,6 +327,33 @@ def test_cron_status_reports_running_gateway(monkeypatch, capsys):
     assert "2026-05-31T12:00:00Z" in out
 
 
+def test_cron_status_does_not_count_enabled_but_paused_job(monkeypatch, capsys):
+    monkeypatch.setattr(cron_cli, "_active_cron_provider_name", lambda: "builtin")
+    monkeypatch.setattr("hermes_cli.gateway.find_gateway_pids", lambda: [1234])
+    monkeypatch.setattr(
+        "cron.jobs.list_jobs",
+        lambda include_disabled=False: [
+            {
+                "enabled": True,
+                "state": "paused",
+                "next_run_at": "2026-05-31T12:00:00Z",
+            },
+            {
+                "enabled": True,
+                "state": "scheduled",
+                "next_run_at": "2026-06-01T00:00:00Z",
+            },
+        ],
+    )
+
+    cron_cli.cron_status()
+
+    out = capsys.readouterr().out
+    assert "1 active job(s)" in out
+    assert "Next run: 2026-06-01T00:00:00Z" in out
+    assert "Next run: 2026-05-31T12:00:00Z" not in out
+
+
 def test_cron_tick_invokes_scheduler_tick_with_verbose(monkeypatch):
     calls = []
     monkeypatch.setattr("cron.scheduler.tick", lambda verbose=False: calls.append(verbose))

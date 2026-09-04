@@ -2351,6 +2351,89 @@ class SessionStore:
 
         return new_entry
 
+    def adopt_compression_child(
+        self,
+        session_key: str,
+        parent_session_id: str,
+        child_session_id: str,
+    ) -> Optional[SessionEntry]:
+        """Atomically publish a compressor-created continuation child.
+
+        ``AIAgent._compress_context`` owns the durable session split: it ends
+        ``parent_session_id`` and creates ``child_session_id`` with the parent
+        link.  The gateway still has to move its stable messaging routing key
+        to that child.  Do that as a compare-and-swap so a concurrent ``/new``,
+        ``/resume``, or newer compression boundary can never be overwritten by
+        a late background rollover.
+
+        Unlike :meth:`switch_session`, this method deliberately does not end
+        or reopen either row; the compressor already completed that lifecycle.
+        """
+        if not session_key or not parent_session_id or not child_session_id:
+            return None
+
+        # Validate the child before publishing it.  Keep this SQLite read out
+        # of the SessionStore lock so a contended state DB cannot stall every
+        # unrelated messaging session.
+        db = getattr(self, "_db", None)
+        if db is not None:
+            try:
+                child = db.get_session(child_session_id)
+            except Exception as exc:
+                logger.warning(
+                    "Compression-child validation failed for %s: %s",
+                    child_session_id,
+                    exc,
+                )
+                return None
+            if (
+                child is None
+                or str(child.get("parent_session_id") or "") != parent_session_id
+                or child.get("end_reason") is not None
+            ):
+                logger.warning(
+                    "Refusing to publish invalid compression child %s for parent %s",
+                    child_session_id,
+                    parent_session_id,
+                )
+                return None
+
+        with self._lock:
+            self._ensure_loaded_locked()
+            entry = self._entries.get(session_key)
+            if entry is None:
+                return None
+            if entry.session_id == child_session_id:
+                return entry
+            if entry.session_id != parent_session_id:
+                logger.info(
+                    "Compression child %s not published for %s: routing already moved %s -> %s",
+                    child_session_id,
+                    session_key,
+                    parent_session_id,
+                    entry.session_id,
+                )
+                return None
+
+            entry.session_id = child_session_id
+            entry.updated_at = _now()
+            entry.last_prompt_tokens = 0
+            entry.expiry_finalized = False
+            routing_data, routing_generation = self._snapshot_routing_locked()
+
+        # Keep SQLite/fsync outside ``_lock``.  A proactive summary can finish
+        # while other chats are routing; publishing this one key must not stall
+        # all of them behind state.db I/O.
+        self._persist_routing_data(routing_data, routing_generation)
+
+        self._record_gateway_session_peer(
+            child_session_id,
+            session_key,
+            entry.origin,
+            display_name=entry.display_name,
+        )
+        return entry
+
     def list_sessions(self, active_minutes: Optional[int] = None) -> List[SessionEntry]:
         """List all sessions, optionally filtered by activity."""
         with self._lock:

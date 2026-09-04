@@ -282,9 +282,16 @@ def cron_status():
 def _print_active_jobs_summary(jobs) -> None:
     """Print the '<N> active job(s)' + next-run line shared by every status
     path (built-in ticker AND external provider)."""
-    if jobs:
-        next_runs = [j.get("next_run_at") for j in jobs if j.get("next_run_at")]
-        print(f"  {len(jobs)} active job(s)")
+    from cron.jobs import is_job_active
+
+    active_jobs = [job for job in jobs if is_job_active(job)]
+    if active_jobs:
+        next_runs = [
+            job.get("next_run_at")
+            for job in active_jobs
+            if job.get("next_run_at")
+        ]
+        print(f"  {len(active_jobs)} active job(s)")
         if next_runs:
             print(f"  Next run: {min(next_runs)}")
     else:

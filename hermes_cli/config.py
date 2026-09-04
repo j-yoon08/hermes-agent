@@ -1419,6 +1419,16 @@ DEFAULT_CONFIG = {
         "target_ratio": 0.20,         # fraction of threshold to preserve as recent tail
         "protect_last_n": 20,         # minimum recent messages to keep uncompressed
         "hygiene_hard_message_limit": 5000,  # gateway session-hygiene force-compress threshold by message count
+        # Messaging-gateway proactive rollover.  When enabled, a completed
+        # turn that reaches ``rollover_threshold`` is compacted in the
+        # background and published as a continuation child before the next
+        # inbound turn.  The old transcript remains searchable in state.db.
+        "proactive_rollover": False,
+        "rollover_threshold": 0.65,
+        "rollover_after_turn": True,
+        "rollover_idle_minutes": 0,    # 0 disables idle-triggered rollover
+        "rollover_notify": True,
+        "rollover_platforms": ["telegram"],
         "protect_first_n": 3,         # non-system head messages always preserved
                                       # verbatim, in ADDITION to the system prompt
                                       # (which is always implicitly protected). Set to

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState, type JSX } from 'react';
 import stories from '@site/src/data/userStories.json';
 import styles from './styles.module.css';
 

@@ -160,6 +160,43 @@ def _write_fixture(tmp_path: Path) -> Path:
     return chunk
 
 
+def test_spectrum_patch_accepts_upstream_ordered_mixed_content(tmp_path: Path) -> None:
+    """Spectrum 8.1.1+ preserves mixed content itself, so the compatibility
+    guard must accept the known ordered-parts mapper without rewriting it."""
+    dist = tmp_path / "node_modules" / "@spectrum-ts" / "imessage" / "dist"
+    dist.mkdir(parents=True)
+    chunk = dist / "index.js"
+    upstream = _tabify(
+        """
+const buildUnwrappedContentMessage = async (client, base, message, messageGuidStr) => {
+  const attachments = messageAttachments(message);
+  const parts = toOrderedParts(message.content.text, attachments);
+  return { id: messageGuidStr, content: asProviderGroup(parts) };
+};
+const rebuildFromAppleMessage = async (client, message, phone, chatGuidHint) => {
+  return buildUnwrappedContentMessage(client, {}, message, message.guid);
+};
+const toInboundMessages = async (client, cache, event, phone) => {
+  return [await buildUnwrappedContentMessage(client, {}, event.message, event.message.guid)];
+};
+"""
+    )
+    chunk.write_text(upstream, encoding="utf-8")
+
+    result = subprocess.run(
+        ["node", str(_PATCHER), str(tmp_path)],
+        cwd=Path.cwd(),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "spectrum mixed attachment patch ok" in result.stderr
+    assert chunk.read_text(encoding="utf-8") == upstream
+    assert "Hermes patch:" not in upstream
+
+
 def test_spectrum_patch_rewrites_the_imessage_mapper(tmp_path: Path) -> None:
     """The dependency patch must apply to the 8.x `@spectrum-ts/imessage` chunk
     and rewrite both inbound mappers to thread text through attachment bubbles."""

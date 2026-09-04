@@ -264,6 +264,33 @@ class TestUnifiedCronjobTool:
         assert listing["jobs"][0]["name"] == "Server Check"
         assert listing["jobs"][0]["state"] == "scheduled"
 
+    def test_registry_handler_forwards_attach_to_session(self, monkeypatch):
+        """The public registry handler must not silently drop continuable mode."""
+        import tools.cronjob_tools as module
+        from tools.registry import registry
+
+        captured = {}
+
+        def fake_cronjob(**kwargs):
+            captured.update(kwargs)
+            return json.dumps({"success": True})
+
+        monkeypatch.setattr(module, "cronjob", fake_cronjob)
+        entry = registry._tools["cronjob"]
+        result = json.loads(
+            entry.handler(
+                {
+                    "action": "update",
+                    "job_id": "briefing123",
+                    "attach_to_session": True,
+                }
+            )
+        )
+
+        assert result["success"] is True
+        assert captured["attach_to_session"] is True
+        assert captured["no_agent"] is None
+
     def test_list_handles_partial_legacy_job_records(self):
         from cron.jobs import save_jobs
 

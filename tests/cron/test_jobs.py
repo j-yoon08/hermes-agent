@@ -601,6 +601,37 @@ class TestMarkJobRun:
         assert updated["last_status"] == "error"
         assert updated["last_error"] == "timeout"
 
+    def test_failure_history_survives_recovery_without_storing_error_text(self, tmp_cron_dir):
+        job = create_job(prompt="Recover", schedule="every 1h")
+
+        mark_job_run(job["id"], success=False, error="sensitive provider detail")
+        first_failure = get_job(job["id"])
+        mark_job_run(job["id"], success=False, error="second provider detail")
+        second_failure = get_job(job["id"])
+        mark_job_run(job["id"], success=True)
+        recovered = get_job(job["id"])
+
+        assert first_failure["consecutive_failures"] == 1
+        assert second_failure["consecutive_failures"] == 2
+        assert recovered["consecutive_failures"] == 0
+        assert recovered["last_failed_at"] == second_failure["last_run_at"]
+        assert recovered["last_recovered_at"] == recovered["last_run_at"]
+        assert recovered["last_recovered_failures"] == 2
+        assert [entry["status"] for entry in recovered["run_history"]] == ["error", "error", "ok"]
+        assert all(set(entry) == {"run_at", "status", "delivery_status"} for entry in recovered["run_history"])
+        assert "sensitive provider detail" not in str(recovered["run_history"])
+
+    def test_run_history_is_bounded(self, tmp_cron_dir, monkeypatch):
+        monkeypatch.setattr("cron.jobs.CRON_RUN_HISTORY_LIMIT", 3)
+        job = create_job(prompt="Bounded", schedule="every 1h")
+
+        for success in (False, True, False, True, True):
+            mark_job_run(job["id"], success=success, error=None if success else "failed")
+
+        updated = get_job(job["id"])
+        assert len(updated["run_history"]) == 3
+        assert [entry["status"] for entry in updated["run_history"]] == ["error", "ok", "ok"]
+
     def test_delivery_error_tracked_separately(self, tmp_cron_dir):
         """Agent succeeds but delivery fails — both tracked independently."""
         job = create_job(prompt="Report", schedule="every 1h")

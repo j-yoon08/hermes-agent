@@ -3148,6 +3148,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         # Track background tasks to prevent garbage collection mid-execution
         self._background_tasks: set = set()
+        # Proactive context rollovers run after the platform has delivered the
+        # current response.  Keep one task per stable messaging session key so
+        # a post-turn threshold and the idle watcher cannot split the same
+        # parent concurrently.
+        self._proactive_rollover_tasks: Dict[str, asyncio.Task] = {}
+        self._proactive_rollover_last_attempt: Dict[str, float] = {}
 
         # scale-to-zero (Phase 0, F13): gateway-scoped "last inbound seen" clock.
         # There is no such clock today (only a per-agent _last_activity_ts), so the
@@ -7378,6 +7384,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Start background session expiry watcher to finalize expired sessions
         asyncio.create_task(self._session_expiry_watcher())
 
+        # Proactively compact idle messaging sessions into continuation
+        # children.  The watcher is a no-op unless compression.proactive_rollover
+        # and compression.rollover_idle_minutes are enabled.
+        _rollover_watcher = asyncio.create_task(
+            self._proactive_rollover_idle_watcher()
+        )
+        self._background_tasks.add(_rollover_watcher)
+        _rollover_watcher.add_done_callback(self._background_tasks.discard)
+
         # Start background kanban notifier — delivers `completed`, `blocked`,
         # `spawn_auto_blocked`, and `crashed` events to gateway subscribers
         # so human-in-the-loop workflows hear back without polling.
@@ -7671,6 +7686,584 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if not getattr(result, "success", True):
             err = getattr(result, "error", "send returned success=False")
             raise RuntimeError(f"adapter.send failed: {err}")
+
+    @staticmethod
+    def _proactive_rollover_settings(user_config: Optional[dict] = None) -> dict:
+        """Return validated proactive-rollover settings from config.yaml."""
+        data = user_config if isinstance(user_config, dict) else _load_gateway_config()
+        comp = data.get("compression", {}) if isinstance(data, dict) else {}
+        if not isinstance(comp, dict):
+            comp = {}
+
+        def _bool(name: str, default: bool) -> bool:
+            value = comp.get(name, default)
+            if isinstance(value, bool):
+                return value
+            return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+        try:
+            threshold = float(comp.get("rollover_threshold", 0.65))
+        except (TypeError, ValueError):
+            threshold = 0.65
+        threshold = min(0.95, max(0.10, threshold))
+
+        try:
+            idle_minutes = float(comp.get("rollover_idle_minutes", 0) or 0)
+        except (TypeError, ValueError):
+            idle_minutes = 0.0
+        idle_minutes = max(0.0, idle_minutes)
+
+        try:
+            hard_message_limit = int(
+                comp.get("hygiene_hard_message_limit", 5000) or 5000
+            )
+        except (TypeError, ValueError):
+            hard_message_limit = 5000
+        hard_message_limit = max(1, hard_message_limit)
+
+        raw_platforms = comp.get("rollover_platforms", ["telegram"])
+        if isinstance(raw_platforms, str):
+            raw_platforms = raw_platforms.split(",")
+        if not isinstance(raw_platforms, (list, tuple, set)):
+            raw_platforms = ["telegram"]
+        platforms = {
+            str(item).strip().lower()
+            for item in raw_platforms
+            if str(item).strip()
+        }
+
+        return {
+            "enabled": _bool("proactive_rollover", False),
+            "after_turn": _bool("rollover_after_turn", True),
+            "threshold": threshold,
+            "idle_minutes": idle_minutes,
+            "notify": _bool("rollover_notify", True),
+            "platforms": platforms,
+            "hard_message_limit": hard_message_limit,
+            "config": data,
+        }
+
+    @staticmethod
+    def _proactive_rollover_platform_allowed(source: Any, settings: dict) -> bool:
+        platform = getattr(source, "platform", None)
+        platform_name = getattr(platform, "value", platform)
+        return str(platform_name or "").strip().lower() in settings.get(
+            "platforms", set()
+        )
+
+    def _start_proactive_rollover_task(
+        self,
+        *,
+        session_key: str,
+        source: SessionSource,
+        expected_session_id: str,
+        trigger: str,
+        prompt_tokens: int = 0,
+        context_length: int = 0,
+    ) -> Optional[asyncio.Task]:
+        """Start exactly one rollover task for a stable messaging session key."""
+        if not session_key or not expected_session_id or self._draining:
+            return None
+        existing = self._proactive_rollover_tasks.get(session_key)
+        if existing is not None and not existing.done():
+            return existing
+
+        task = asyncio.create_task(
+            self._proactive_rollover_session(
+                session_key=session_key,
+                source=source,
+                expected_session_id=expected_session_id,
+                trigger=trigger,
+                prompt_tokens=prompt_tokens,
+                context_length=context_length,
+            )
+        )
+        self._proactive_rollover_tasks[session_key] = task
+        self._background_tasks.add(task)
+
+        def _done(done_task: asyncio.Task) -> None:
+            if self._proactive_rollover_tasks.get(session_key) is done_task:
+                self._proactive_rollover_tasks.pop(session_key, None)
+            self._background_tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            try:
+                done_task.result()
+            except Exception:
+                logger.warning(
+                    "Proactive rollover task failed for %s",
+                    session_key,
+                    exc_info=True,
+                )
+
+        task.add_done_callback(_done)
+        return task
+
+    def _register_proactive_rollover_after_delivery(
+        self,
+        *,
+        session_entry: Any,
+        source: SessionSource,
+        run_generation: int,
+        prompt_tokens: int,
+        context_length: int,
+        failed: bool,
+    ) -> bool:
+        """Arm a threshold rollover at the platform's post-delivery boundary."""
+        if failed or session_entry is None:
+            return False
+        settings = self._proactive_rollover_settings()
+        if (
+            not settings["enabled"]
+            or not settings["after_turn"]
+            or not self._proactive_rollover_platform_allowed(source, settings)
+        ):
+            return False
+
+        try:
+            prompt_tokens = max(0, int(prompt_tokens or 0))
+        except (TypeError, ValueError):
+            prompt_tokens = 0
+        try:
+            context_length = max(0, int(context_length or 0))
+        except (TypeError, ValueError):
+            context_length = 0
+
+        # Avoid registering a post-delivery callback on ordinary low-context
+        # turns when the provider supplied a trustworthy prompt count.  If the
+        # count is unavailable, let the background task estimate from SQLite.
+        if (
+            prompt_tokens > 0
+            and context_length > 0
+            and prompt_tokens < int(context_length * settings["threshold"])
+        ):
+            return False
+
+        session_key = str(getattr(session_entry, "session_key", "") or "")
+        expected_session_id = str(
+            getattr(session_entry, "session_id", "") or ""
+        )
+        if not session_key or not expected_session_id:
+            return False
+
+        def _launch() -> None:
+            self._start_proactive_rollover_task(
+                session_key=session_key,
+                source=source,
+                expected_session_id=expected_session_id,
+                trigger="threshold",
+                prompt_tokens=prompt_tokens,
+                context_length=context_length,
+            )
+
+        adapter = self._adapter_for_source(source)
+        if adapter and hasattr(adapter, "register_post_delivery_callback"):
+            adapter.register_post_delivery_callback(
+                session_key,
+                _launch,
+                generation=run_generation,
+            )
+        else:
+            _launch()
+        return True
+
+    async def _rollback_unpublished_rollover(
+        self,
+        *,
+        session_key: str,
+        parent_session_id: str,
+        child_session_id: str,
+        reason: str,
+    ) -> None:
+        """Restore the parent when a child split cannot be safely published."""
+        try:
+            current = await self.async_session_store.peek_session_id(session_key)
+        except Exception:
+            current = None
+        raw_db = getattr(self._session_db, "_db", self._session_db)
+        if raw_db is None:
+            return
+
+        def _repair() -> None:
+            try:
+                raw_db.end_session(child_session_id, reason)
+            except Exception:
+                pass
+            if current in {None, parent_session_id}:
+                try:
+                    raw_db.reopen_session(parent_session_id)
+                except Exception:
+                    pass
+
+        await asyncio.to_thread(_repair)
+
+    async def _proactive_rollover_session(
+        self,
+        *,
+        session_key: str,
+        source: SessionSource,
+        expected_session_id: str,
+        trigger: str,
+        prompt_tokens: int = 0,
+        context_length: int = 0,
+    ) -> bool:
+        """Summarize one completed transcript and publish its continuation child."""
+        settings = self._proactive_rollover_settings()
+        if (
+            not settings["enabled"]
+            or not self._proactive_rollover_platform_allowed(source, settings)
+            or self._draining
+        ):
+            return False
+
+        # The expected id is a compare-and-swap generation token.  A /new,
+        # /resume, or earlier compression boundary wins over this late task.
+        current_session_id = await self.async_session_store.peek_session_id(
+            session_key
+        )
+        if current_session_id != expected_session_id:
+            return False
+        if session_key in self._running_agents:
+            logger.info(
+                "Proactive rollover deferred for %s: agent turn is active",
+                session_key,
+            )
+            return False
+        if self._pending_approvals.get(session_key):
+            logger.info(
+                "Proactive rollover deferred for %s: approval is pending",
+                session_key,
+            )
+            return False
+
+        has_processes = getattr(
+            self.session_store, "_has_active_processes_fn", None
+        )
+        if callable(has_processes):
+            try:
+                if await asyncio.to_thread(has_processes, session_key):
+                    logger.info(
+                        "Proactive rollover deferred for %s: background process is active",
+                        session_key,
+                    )
+                    return False
+            except Exception:
+                logger.debug(
+                    "Active-process check failed for proactive rollover %s",
+                    session_key,
+                    exc_info=True,
+                )
+
+        history = await self.async_session_store.load_transcript(
+            expected_session_id
+        )
+        messages = [
+            message
+            for message in history
+            if message.get("role") in {"user", "assistant", "tool"}
+        ]
+        if len(messages) < 4:
+            return False
+
+        from agent.model_metadata import (
+            estimate_messages_tokens_rough,
+            get_model_context_length_async,
+        )
+
+        config = settings["config"]
+        model, runtime = await asyncio.to_thread(
+            self._resolve_session_agent_runtime,
+            source=source,
+            session_key=session_key,
+            user_config=config,
+        )
+        if context_length <= 0:
+            context_length = await get_model_context_length_async(
+                model,
+                base_url=runtime.get("base_url") or "",
+                api_key=runtime.get("api_key") or "",
+                provider=runtime.get("provider") or "",
+            )
+
+        if prompt_tokens <= 0:
+            try:
+                routed_entry = await self.async_session_store.lookup_by_session_id(
+                    expected_session_id
+                )
+                prompt_tokens = int(
+                    getattr(routed_entry, "last_prompt_tokens", 0) or 0
+                )
+            except Exception:
+                prompt_tokens = 0
+        if prompt_tokens <= 0:
+            prompt_tokens = estimate_messages_tokens_rough(messages)
+
+        if trigger == "threshold":
+            token_threshold = int(context_length * settings["threshold"])
+            if (
+                prompt_tokens < token_threshold
+                and len(messages) < settings["hard_message_limit"]
+            ):
+                return False
+
+        logger.info(
+            "Proactive rollover starting: key=%s session=%s trigger=%s messages=%d tokens=~%s threshold=%d%%",
+            session_key,
+            expected_session_id,
+            trigger,
+            len(messages),
+            f"{prompt_tokens:,}",
+            int(settings["threshold"] * 100),
+        )
+
+        raw_db = getattr(self._session_db, "_db", self._session_db)
+        rollover_agent = None
+        child_session_id = ""
+        try:
+            from run_agent import AIAgent
+
+            def _compress_in_worker():
+                agent = AIAgent(
+                    **runtime,
+                    model=model,
+                    max_iterations=4,
+                    quiet_mode=True,
+                    skip_memory=True,
+                    enabled_toolsets=["memory"],
+                    session_id=expected_session_id,
+                    session_db=raw_db,
+                    platform=getattr(source.platform, "value", source.platform),
+                    user_id=source.user_id,
+                    user_id_alt=getattr(source, "user_id_alt", None),
+                    user_name=source.user_name,
+                    chat_id=source.chat_id,
+                    chat_name=source.chat_name,
+                    chat_type=source.chat_type,
+                    thread_id=source.thread_id,
+                    gateway_session_key=session_key,
+                )
+                # A proactive rollover is intentionally a physical child
+                # session, not an in-place archive.  This is the only
+                # prompt-cache-breaking operation and compression is the
+                # documented exception to the cache-preservation invariant.
+                agent.compression_in_place = False
+                bind_state = getattr(
+                    getattr(agent, "context_compressor", None),
+                    "bind_session_state",
+                    None,
+                )
+                if callable(bind_state):
+                    bind_state(raw_db, expected_session_id)
+                agent._end_session_on_close = False
+                agent._print_fn = lambda *args, **kwargs: None
+                compressed, _ = agent._compress_context(
+                    messages,
+                    "",
+                    approx_tokens=prompt_tokens,
+                )
+                return agent, compressed
+
+            rollover_agent, compressed = await self._run_in_executor_with_context(
+                _compress_in_worker
+            )
+            child_session_id = str(rollover_agent.session_id or "")
+            compressor = getattr(rollover_agent, "context_compressor", None)
+            if (
+                not child_session_id
+                or child_session_id == expected_session_id
+                or getattr(compressor, "_last_compress_aborted", False)
+            ):
+                return False
+
+            try:
+                await self.async_session_store.rewrite_transcript(
+                    child_session_id,
+                    compressed,
+                )
+            except Exception:
+                await self._rollback_unpublished_rollover(
+                    session_key=session_key,
+                    parent_session_id=expected_session_id,
+                    child_session_id=child_session_id,
+                    reason="proactive_rollover_rewrite_failed",
+                )
+                raise
+
+            adopted = await self.async_session_store.adopt_compression_child(
+                session_key,
+                expected_session_id,
+                child_session_id,
+            )
+            if adopted is None:
+                await self._rollback_unpublished_rollover(
+                    session_key=session_key,
+                    parent_session_id=expected_session_id,
+                    child_session_id=child_session_id,
+                    reason="proactive_rollover_superseded",
+                )
+                return False
+
+            await asyncio.to_thread(
+                self._sync_telegram_topic_binding,
+                source,
+                adopted,
+                reason="proactive-rollover",
+            )
+            self._evict_cached_agent(session_key)
+            await self._refresh_agent_cache_message_count(
+                session_key,
+                child_session_id,
+            )
+            await self.hooks.emit(
+                "session:compress",
+                {
+                    "platform": getattr(source.platform, "value", source.platform),
+                    "session_id": child_session_id,
+                    "old_session_id": expected_session_id,
+                    "in_place": False,
+                    "compression_count": getattr(compressor, "compression_count", 1),
+                    "reason": "proactive_rollover",
+                },
+            )
+
+            logger.info(
+                "Proactive rollover complete: key=%s %s -> %s messages=%d->%d",
+                session_key,
+                expected_session_id,
+                child_session_id,
+                len(messages),
+                len(compressed),
+            )
+
+            if settings["notify"]:
+                adapter = self._adapter_for_source(source)
+                if adapter is not None:
+                    label = (
+                        f"컨텍스트 사용량 {int(settings['threshold'] * 100)}%"
+                        if trigger == "threshold"
+                        else f"{int(settings['idle_minutes'])}분 유휴"
+                    )
+                    try:
+                        await adapter.send(
+                            source.chat_id,
+                            f"🧭 {label} 기준으로 이전 대화를 요약하고 새 세션으로 전환했습니다. 다음 메시지는 요약된 맥락에서 이어집니다.",
+                            metadata=self._thread_metadata_for_source(source, None),
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Proactive rollover notice delivery failed for %s",
+                            session_key,
+                            exc_info=True,
+                        )
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # If compression minted a child but an exception occurred before it
+            # was published, restore the still-routed parent.  A successfully
+            # adopted child is left intact; notification/hook failures are
+            # isolated above and never reach this branch.
+            if child_session_id and child_session_id != expected_session_id:
+                current = await self.async_session_store.peek_session_id(session_key)
+                if current != child_session_id:
+                    await self._rollback_unpublished_rollover(
+                        session_key=session_key,
+                        parent_session_id=expected_session_id,
+                        child_session_id=child_session_id,
+                        reason="proactive_rollover_failed",
+                    )
+            logger.warning(
+                "Proactive rollover failed for %s; existing routing preserved",
+                session_key,
+                exc_info=True,
+            )
+            return False
+        finally:
+            if rollover_agent is not None:
+                await self._cleanup_agent_resources_off_loop(
+                    rollover_agent,
+                    context="proactive rollover",
+                )
+
+    async def _proactive_rollover_idle_watcher(
+        self,
+        interval: int = 300,
+    ) -> None:
+        """Rotate pressured or idle messaging sessions outside user turns."""
+        await asyncio.sleep(60)
+        while self._running:
+            try:
+                settings = self._proactive_rollover_settings()
+                idle_minutes = settings["idle_minutes"]
+                if settings["enabled"]:
+                    now = time.time()
+                    entries = await self.async_session_store.list_sessions()
+                    for entry in entries:
+                        source = getattr(entry, "origin", None)
+                        if (
+                            source is None
+                            or not self._proactive_rollover_platform_allowed(
+                                source, settings
+                            )
+                        ):
+                            continue
+                        try:
+                            idle_seconds = now - entry.updated_at.timestamp()
+                        except Exception:
+                            continue
+                        idle_due = (
+                            idle_minutes > 0
+                            and idle_seconds >= idle_minutes * 60
+                        )
+                        # Startup/restart recovery: a prior gateway may have
+                        # persisted a high real prompt count but exited before
+                        # its post-delivery callback ran.  Use a conservative
+                        # 32K prefilter; the task resolves the model's real
+                        # context length and applies rollover_threshold before
+                        # doing any summary work.
+                        pressure_candidate = int(
+                            entry.last_prompt_tokens or 0
+                        ) >= 32_768
+                        if not idle_due and not pressure_candidate:
+                            continue
+                        session_key = str(entry.session_key or "")
+                        session_id = str(entry.session_id or "")
+                        if (
+                            not session_key
+                            or not session_id
+                            or session_key in self._running_agents
+                        ):
+                            continue
+                        last_attempt = self._proactive_rollover_last_attempt.get(
+                            session_id, 0.0
+                        )
+                        if now - last_attempt < 3600:
+                            continue
+                        self._proactive_rollover_last_attempt[session_id] = now
+                        self._start_proactive_rollover_task(
+                            session_key=session_key,
+                            source=source,
+                            expected_session_id=session_id,
+                            trigger="idle" if idle_due else "threshold",
+                            prompt_tokens=int(entry.last_prompt_tokens or 0),
+                            context_length=0,
+                        )
+
+                    if len(self._proactive_rollover_last_attempt) > 2048:
+                        cutoff = now - 86400
+                        self._proactive_rollover_last_attempt = {
+                            sid: attempted
+                            for sid, attempted in self._proactive_rollover_last_attempt.items()
+                            if attempted >= cutoff
+                        }
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "Proactive idle-rollover watcher failed",
+                    exc_info=True,
+                )
+            await asyncio.sleep(interval)
 
     async def _session_expiry_watcher(self, interval: int = 300):
         """Background task that finalizes expired sessions.
@@ -9043,6 +9636,30 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Otherwise control/session commands like /new or /help get silently
         # consumed as update answers instead of being dispatched normally.
         _quick_key = self._session_key_for_source(source)
+        # A response-triggered rollover starts at the adapter's post-delivery
+        # boundary and may still be summarizing when the next inbound task is
+        # dispatched. Wait before resolving the durable session id; otherwise
+        # this turn could re-open the just-ended parent and fork a sibling
+        # continuation. The auxiliary compression call has its own configured
+        # timeout, so this wait is bounded by that task.
+        _rollover_task = getattr(
+            self, "_proactive_rollover_tasks", {}
+        ).get(_quick_key)
+        if _rollover_task is not None and not _rollover_task.done():
+            logger.info(
+                "Inbound turn waiting for proactive rollover: session=%s",
+                _quick_key,
+            )
+            try:
+                await asyncio.shield(_rollover_task)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "Proactive rollover wait failed for %s; continuing with persisted routing",
+                    _quick_key,
+                    exc_info=True,
+                )
         _update_prompts = getattr(self, "_update_prompt_pending", {})
         if _update_prompts.get(_quick_key):
             raw = (event.text or "").strip()
@@ -10101,10 +10718,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 plugin_handler = get_plugin_command_handler(command.replace("_", "-"))
                 if plugin_handler:
                     user_args = event.get_command_args().strip()
-                    result = plugin_handler(user_args)
-                    if asyncio.iscoroutine(result):
-                        result = await result
-                    return str(result) if result else None
+                    return await self._run_plugin_gateway_command(
+                        plugin_handler,
+                        user_args,
+                        event=event,
+                        source=source,
+                        session_key=_quick_key,
+                    )
             except Exception as e:
                 logger.warning("Plugin command dispatch failed: %s", e)
 
@@ -11130,17 +11750,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
 
             # Read model + compression config from config.yaml.
-            # NOTE: hygiene threshold is intentionally HIGHER than the agent's
-            # own compressor (0.85 vs 0.50).  Hygiene is a safety net for
-            # sessions that grew too large between turns — it fires pre-agent
-            # to prevent API failures.  The agent's own compressor handles
-            # normal context management during its tool loop with accurate
-            # real token counts.  Having hygiene at 0.50 caused premature
-            # compression on every turn in long gateway sessions.
+            # Hygiene is a safety net for sessions that grew too large between
+            # turns. It normally stays at 85%; when proactive rollover is
+            # enabled it shares the operator's earlier rollover threshold so a
+            # missed post-delivery callback cannot reach the provider limit.
             _hyg_model = "anthropic/claude-sonnet-4.6"
             _hyg_threshold_pct = 0.85
             _hyg_compression_enabled = True
             _hyg_hard_msg_limit = 5000
+            _hyg_rollover_enabled = False
+            _hyg_rollover_notify = False
             _hyg_config_context_length = None
             _hyg_provider = None
             _hyg_base_url = None
@@ -11175,6 +11794,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         _hyg_compression_enabled = str(
                             _comp_cfg.get("enabled", True)
                         ).lower() in {"true", "1", "yes"}
+                        _hyg_rollover_settings = self._proactive_rollover_settings(
+                            _hyg_data
+                        )
+                        if (
+                            _hyg_rollover_settings["enabled"]
+                            and self._proactive_rollover_platform_allowed(
+                                source, _hyg_rollover_settings
+                            )
+                        ):
+                            _hyg_rollover_enabled = True
+                            _hyg_rollover_notify = _hyg_rollover_settings["notify"]
+                            _hyg_threshold_pct = _hyg_rollover_settings["threshold"]
                         _raw_hard_limit = _comp_cfg.get("hygiene_hard_message_limit")
                         if _raw_hard_limit is not None:
                             try:
@@ -11324,16 +11955,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                     session_db=_hyg_session_db,
                                 )
                                 try:
-                                    # Gateway hygiene runs before the user turn
-                                    # starts and already owns the session binding.
-                                    # Prefer in-place compaction here: it archives
-                                    # old rows under the same session id instead of
-                                    # minting a continuation child that then has to
-                                    # be published back to SessionStore/topic
-                                    # bindings.  If no SessionDB is available,
-                                    # compress_context leaves this flag false and
-                                    # the guard below preserves the transcript.
-                                    _hyg_agent.compression_in_place = True
+                                    # Default hygiene keeps the durable id. An
+                                    # explicitly-enabled proactive rollover instead
+                                    # creates the same physical continuation child
+                                    # as the post-delivery path.
+                                    _hyg_agent.compression_in_place = not _hyg_rollover_enabled
                                     _bind_hyg_state = getattr(
                                         getattr(_hyg_agent, "context_compressor", None),
                                         "bind_session_state",
@@ -11362,19 +11988,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                     # a new session_id.  Write compressed messages into
                                     # the NEW session so the old transcript stays intact
                                     # and searchable via session_search.
+                                    _hyg_parent_sid = session_entry.session_id
                                     _hyg_new_sid = _hyg_agent.session_id
-                                    _hyg_rotated = _hyg_new_sid != session_entry.session_id
+                                    _hyg_rotated = _hyg_new_sid != _hyg_parent_sid
                                     _hyg_in_place = bool(
                                         getattr(_hyg_agent, "_last_compaction_in_place", False)
                                     )
-                                    if _hyg_rotated:
-                                        session_entry.session_id = _hyg_new_sid
-                                        await self.async_session_store._save()
-                                        await asyncio.to_thread(
-                                            self._sync_telegram_topic_binding,
-                                            source, session_entry,
-                                            reason="hygiene-compression",
-                                        )
 
                                     # Only rewrite the transcript when rotation produced
                                     # a NEW session id.  In-place compaction does NOT
@@ -11397,9 +12016,33 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                     # messages and replace them with only the compressed
                                     # summary (permanent data loss, #21301).
                                     if _hyg_rotated:
-                                        await self.async_session_store.rewrite_transcript(
-                                            session_entry.session_id, _compressed
-                                        )
+                                        try:
+                                            await self.async_session_store.rewrite_transcript(
+                                                _hyg_new_sid, _compressed
+                                            )
+                                            _adopted = await self.async_session_store.adopt_compression_child(
+                                                session_key,
+                                                _hyg_parent_sid,
+                                                _hyg_new_sid,
+                                            )
+                                            if _adopted is None:
+                                                raise RuntimeError(
+                                                    "hygiene compression child lost routing compare-and-swap"
+                                                )
+                                            session_entry = _adopted
+                                            await asyncio.to_thread(
+                                                self._sync_telegram_topic_binding,
+                                                source, session_entry,
+                                                reason="hygiene-compression",
+                                            )
+                                        except Exception:
+                                            await self._rollback_unpublished_rollover(
+                                                session_key=session_key,
+                                                parent_session_id=_hyg_parent_sid,
+                                                child_session_id=_hyg_new_sid,
+                                                reason="hygiene_rollover_failed",
+                                            )
+                                            raise
                                         # Reset stored token count — transcript rewritten
                                         session_entry.last_prompt_tokens = 0
                                         history = _compressed
@@ -11438,6 +12081,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                         _msg_count, _new_count,
                                         f"{_approx_tokens:,}", f"{_new_tokens:,}",
                                     )
+
+                                    if (
+                                        _hyg_rollover_enabled
+                                        and _hyg_rollover_notify
+                                        and _hyg_rotated
+                                    ):
+                                        try:
+                                            _adapter = self._adapter_for_source(source)
+                                            if _adapter and source.chat_id:
+                                                await _adapter.send(
+                                                    source.chat_id,
+                                                    "🧭 컨텍스트 한계에 도달하기 전에 이전 대화를 요약하고 새 세션으로 전환했습니다. 현재 명령은 요약된 맥락에서 이어집니다.",
+                                                    metadata=_hyg_meta,
+                                                )
+                                        except Exception:
+                                            logger.warning(
+                                                "Failed to deliver hygiene rollover notice",
+                                                exc_info=True,
+                                            )
 
                                     if _new_tokens >= _warn_token_threshold:
                                         logger.warning(
@@ -12178,6 +12840,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # Fail-safe inside the helper.
             await self._refresh_agent_cache_message_count(
                 session_key, session_entry.session_id
+            )
+
+            # Arm proactive compression only after this turn is durably
+            # persisted. The adapter fires the callback after it delivers the
+            # main response, so summary latency stays off the current command's
+            # critical path while the next command is serialized behind the
+            # rollover task.
+            self._register_proactive_rollover_after_delivery(
+                session_entry=session_entry,
+                source=source,
+                run_generation=run_generation,
+                prompt_tokens=agent_result.get("last_prompt_tokens", 0),
+                context_length=agent_result.get("context_length", 0),
+                failed=bool(agent_result.get("failed")),
             )
 
             # Intentional silence is a delivery decision, not a transcript
@@ -15046,6 +15722,121 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             profile=getattr(context.source, "profile", "") or "",
             async_delivery=_async_delivery,
         )
+
+    async def _run_plugin_gateway_command(
+        self,
+        handler,
+        raw_args: str,
+        *,
+        event: MessageEvent,
+        source: SessionSource,
+        session_key: str,
+    ) -> Optional[str]:
+        """Run a plugin slash command with the originating gateway context.
+
+        Plugin commands bypass the normal agent loop, so they must establish
+        their own task-local session identity and approval callback. Run the
+        potentially blocking sync handler in the gateway executor: a handler
+        may wait for an inline approval button or perform bounded I/O, neither
+        of which may block the asyncio loop that receives the button callback.
+        """
+        from gateway.session_context import clear_session_vars, set_session_vars
+        from hermes_cli.plugins import resolve_plugin_command_result
+        from tools.approval import (
+            register_gateway_notify,
+            reset_current_session_key,
+            set_current_session_key,
+            unregister_gateway_notify,
+        )
+
+        adapter = self._adapter_for_source(source)
+        if adapter is None:
+            raise RuntimeError("plugin command has no gateway adapter")
+        loop = asyncio.get_running_loop()
+        metadata = self._thread_metadata_for_source(source, event.message_id)
+
+        session_tokens = set_session_vars(
+            platform=source.platform.value if source.platform else "",
+            chat_id=str(source.chat_id or ""),
+            chat_name=str(source.chat_name or ""),
+            thread_id=str(source.thread_id or ""),
+            user_id=str(source.user_id or ""),
+            user_name=str(source.user_name or ""),
+            session_key=session_key or "",
+            message_id=str(event.message_id or ""),
+            profile=getattr(source, "profile", "") or "",
+            async_delivery=getattr(adapter, "supports_async_delivery", True),
+        )
+        approval_token = set_current_session_key(session_key or "")
+
+        def approval_notify(approval_data: dict) -> None:
+            pause = getattr(adapter, "pause_typing_for_chat", None)
+            if callable(pause):
+                pause(source.chat_id)
+
+            command = _redact_approval_command(approval_data.get("command", ""))
+            description = approval_data.get("description", "dangerous command")
+            allow_permanent = approval_data.get("allow_permanent", True)
+            smart_denied = approval_data.get("smart_denied", False)
+
+            if getattr(type(adapter), "send_exec_approval", None) is not None:
+                future = safe_schedule_threadsafe(
+                    adapter.send_exec_approval(
+                        chat_id=source.chat_id,
+                        command=command,
+                        session_key=session_key,
+                        description=description,
+                        metadata=metadata,
+                        allow_permanent=allow_permanent,
+                        smart_denied=smart_denied,
+                    ),
+                    loop,
+                    logger=logger,
+                    log_message="plugin command approval scheduling error",
+                )
+                if future is not None:
+                    result = future.result(timeout=15)
+                    if getattr(result, "success", False):
+                        return
+                    logger.warning(
+                        "Plugin command button approval send failed; using text fallback: %s",
+                        getattr(result, "error", "unknown error"),
+                    )
+
+            prefix = getattr(adapter, "typed_command_prefix", "/")
+            message = _format_exec_approval_fallback(
+                command,
+                description,
+                prefix,
+                allow_permanent=allow_permanent,
+                smart_denied=smart_denied,
+            )
+            future = safe_schedule_threadsafe(
+                adapter.send(source.chat_id, message, metadata=metadata),
+                loop,
+                logger=logger,
+                log_message="plugin command approval fallback scheduling error",
+            )
+            if future is None:
+                raise RuntimeError("plugin command approval delivery is unavailable")
+            result = future.result(timeout=15)
+            if getattr(result, "success", True) is False:
+                raise RuntimeError(
+                    "plugin command approval delivery failed: "
+                    + str(getattr(result, "error", "unknown error"))
+                )
+
+        register_gateway_notify(session_key or "", approval_notify)
+        try:
+            def invoke_handler():
+                return resolve_plugin_command_result(handler(raw_args))
+
+            result = await self._run_in_executor_with_context(invoke_handler)
+            return str(result) if result else None
+        finally:
+            unregister_gateway_notify(session_key or "")
+            reset_current_session_key(approval_token)
+            clear_session_vars(session_tokens)
 
     def _clear_session_env(self, tokens: list) -> None:
         """Restore session context variables to their pre-handler values."""

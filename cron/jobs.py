@@ -83,6 +83,10 @@ TICKER_SUCCESS_FILE = CRON_DIR / "ticker_last_success"
 # threshold in `hermes cron status` (hermes_cli/cron.py), so the two never
 # drift apart.
 TICKER_INTERVAL_SECONDS = 60
+# Bounded, outcome-only run history kept with each job.  Error text is
+# intentionally excluded: jobs.json is a status surface, while full details
+# already live in the protected per-run output files.
+CRON_RUN_HISTORY_LIMIT = 50
 
 # In-process lock protecting load_jobs→modify→save_jobs cycles.
 # Required when tick() runs jobs in parallel threads — without this,
@@ -868,6 +872,24 @@ def load_jobs() -> List[Dict[str, Any]]:
     )
 
 
+def is_job_active(job: Dict[str, Any]) -> bool:
+    """Return whether a stored job is eligible for future scheduler fires.
+
+    ``enabled`` and ``state`` are separate persisted fields for backward
+    compatibility, so corrupted or hand-edited records can be enabled while
+    still paused. Scheduler claims already reject that combination; status
+    surfaces must use the same invariant instead of counting ``enabled``
+    alone.
+    """
+    state = job.get("state") or (
+        "scheduled" if job.get("enabled", True) else "paused"
+    )
+    return bool(
+        job.get("enabled", True)
+        and state not in {"paused", "completed"}
+    )
+
+
 def _save_jobs_unlocked(jobs: List[Dict[str, Any]]):
     """Save all jobs to storage. Caller must hold _jobs_lock()."""
     jobs_file = _current_cron_store().jobs_file
@@ -1481,6 +1503,40 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
         for i, job in enumerate(jobs):
             if job["id"] == job_id:
                 now = _hermes_now().isoformat()
+                previous_failures = job.get("consecutive_failures", 0)
+                if not isinstance(previous_failures, int) or previous_failures < 0:
+                    previous_failures = 0
+
+                history = job.get("run_history")
+                if not isinstance(history, list):
+                    history = []
+                history = [
+                    entry for entry in history
+                    if isinstance(entry, dict)
+                    and entry.get("status") in {"ok", "error"}
+                    and isinstance(entry.get("run_at"), str)
+                ]
+                history.append({
+                    "run_at": now,
+                    "status": "ok" if success else "error",
+                    "delivery_status": "error" if delivery_error else "ok",
+                })
+                job["run_history"] = history[-CRON_RUN_HISTORY_LIMIT:]
+
+                if success:
+                    job["last_success_at"] = now
+                    job["consecutive_failures"] = 0
+                    if previous_failures:
+                        job["last_recovered_at"] = now
+                        job["last_recovered_failures"] = previous_failures
+                else:
+                    job["last_failed_at"] = now
+                    job["consecutive_failures"] = previous_failures + 1
+                if delivery_error:
+                    job["last_delivery_failed_at"] = now
+                else:
+                    job["last_delivery_success_at"] = now
+
                 job["last_run_at"] = now
                 job["last_status"] = "ok" if success else "error"
                 job["last_error"] = error if not success else None

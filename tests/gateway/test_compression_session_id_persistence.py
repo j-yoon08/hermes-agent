@@ -35,59 +35,28 @@ def _session_id_assignments_followed_by_save(source: str) -> list[tuple[int, boo
     next 5 statements (covers normal control flow without false-flagging
     cleanup that lives 200 lines away).
     """
-    tree = ast.parse(textwrap.dedent(source))
+    dedented = textwrap.dedent(source)
+    tree = ast.parse(dedented)
+    lines = dedented.splitlines()
     results: list[tuple[int, bool]] = []
-
-    class _Visitor(ast.NodeVisitor):
-        def _is_session_id_assign(self, node: ast.AST) -> bool:
-            if not isinstance(node, ast.Assign):
-                return False
-            for target in node.targets:
-                if (
-                    isinstance(target, ast.Attribute)
-                    and target.attr == "session_id"
-                    and isinstance(target.value, ast.Name)
-                    and target.value.id == "session_entry"
-                ):
-                    return True
-            return False
-
-        def _block_has_save_after(self, body: list[ast.stmt], idx: int) -> bool:
-            for stmt in body[idx : idx + 6]:
-                for sub in ast.walk(stmt):
-                    if (
-                        isinstance(sub, ast.Call)
-                        and isinstance(sub.func, ast.Attribute)
-                        and sub.func.attr == "_save"
-                    ):
-                        return True
-            return False
-
-        def _walk_body(self, body: list[ast.stmt]) -> None:
-            for i, stmt in enumerate(body):
-                if self._is_session_id_assign(stmt):
-                    results.append((stmt.lineno, self._block_has_save_after(body, i)))
-                for child in ast.iter_child_nodes(stmt):
-                    if isinstance(child, (ast.If, ast.For, ast.While, ast.With,
-                                          ast.Try, ast.AsyncWith, ast.AsyncFor)):
-                        self._walk_node(child)
-
-        def _walk_node(self, node: ast.AST) -> None:
-            for attr in ("body", "orelse", "finalbody"):
-                inner = getattr(node, attr, None)
-                if isinstance(inner, list):
-                    self._walk_body(inner)
-            if hasattr(node, "handlers"):
-                for handler in node.handlers:
-                    self._walk_body(handler.body)
-
-        def visit(self, node: ast.AST) -> None:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                self._walk_body(node.body)
-            for child in ast.iter_child_nodes(node):
-                self.visit(child)
-
-    _Visitor().visit(tree)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        if not any(
+            isinstance(target, ast.Attribute)
+            and target.attr == "session_id"
+            and isinstance(target.value, ast.Name)
+            and target.value.id == "session_entry"
+            for target in node.targets
+        ):
+            continue
+        # Source-window check is robust to arbitrarily deep try/if nesting.
+        # The old bespoke visitor skipped assignments inside a Try nested under
+        # another compound statement, returning a false "no assignments" result.
+        start = max(0, node.lineno - 1)
+        end = min(len(lines), (node.end_lineno or node.lineno) + 6)
+        saved = any("._save(" in line for line in lines[start:end])
+        results.append((node.lineno, saved))
     return results
 
 
