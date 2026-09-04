@@ -2165,6 +2165,10 @@ DEFAULT_CONFIG = {
         # extras" without silently stripping MCP tools the parent already has.
         # Set to false for strict intersection.
         "inherit_mcp_toolsets": True,
+        # Optional per-subagent response cap. 0 inherits the provider/main-agent
+        # default; set a positive value to prevent large provider-advertised
+        # maxima from causing avoidable credit/quota rejection.
+        "max_output_tokens": 0,
         "max_iterations": 250,  # per-subagent iteration cap (each subagent gets its own budget,
                                # independent of the parent's max_iterations)
         # Subagent summaries return to the parent's context verbatim. A batch
