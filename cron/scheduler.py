@@ -292,6 +292,45 @@ def _log_tick_yield_once(reason: str) -> None:
     _last_yield_log = {"reason": reason, "at": now}
 
 
+def _structured_cron_failure_reason(text: str) -> str | None:
+    """Extract one safe, bounded reason from a JSON-emitting script failure."""
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        payload = json.loads(text[start : end + 1])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    candidates: list[Any] = [
+        payload.get("error"),
+        payload.get("alert"),
+        payload.get("message"),
+    ]
+    errors = payload.get("errors")
+    if isinstance(errors, list) and errors:
+        candidates.append(errors[0])
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            reason = candidate.strip()
+            if reason == "legacy personal-ai-native SQLite changed after Postgres cutover":
+                return "이전 SQLite 파일에서 예상하지 못한 변경이 감지됐습니다."
+            return reason
+
+    try:
+        error_count = int(payload.get("error_count") or 0)
+    except (TypeError, ValueError):
+        error_count = 0
+    if error_count > 0:
+        return f"처리 오류가 {min(error_count, 99)}건 발생했습니다."
+    if payload.get("ok") is False:
+        return "작업이 안전 검증을 통과하지 못했습니다."
+    return None
+
+
 def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     """Return a compact one-line failure message for chat delivery.
 
@@ -416,10 +455,15 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
             "Full details saved in cron output."
         )
 
+    # Prefer a script's structured JSON reason over its raw wrapper. This keeps
+    # actionable alert/error fields while avoiding disclosure of sibling paths
+    # and payload metadata in chat; the complete output remains on disk.
+    structured_reason = _structured_cron_failure_reason(text)
+
     # Strip common exception wrappers and collapse provider payloads. Bound
     # the input first so a multi-KB provider blob cannot slow the
     # substitutions.
-    cleaned = re.sub(
+    cleaned = structured_reason or re.sub(
         r"^(RuntimeError|Exception|ValueError|HTTPStatusError):\s*",
         "", text[:2000],
     )

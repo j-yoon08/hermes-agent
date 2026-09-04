@@ -258,7 +258,7 @@ class TestUnifiedCronjobTool:
             return json.dumps({"success": True})
 
         monkeypatch.setattr(module, "cronjob", fake_cronjob)
-        entry = registry._tools["cronjob"]
+        entry = registry._tools["cronjob_manage"]
         result = json.loads(
             entry.handler(
                 {
