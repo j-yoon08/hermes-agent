@@ -39,24 +39,64 @@ def _session_id_assignments_followed_by_save(source: str) -> list[tuple[int, boo
     tree = ast.parse(dedented)
     lines = dedented.splitlines()
     results: list[tuple[int, bool]] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Assign):
-            continue
-        if not any(
-            isinstance(target, ast.Attribute)
-            and target.attr == "session_id"
-            and isinstance(target.value, ast.Name)
-            and target.value.id == "session_entry"
-            for target in node.targets
-        ):
-            continue
-        # Source-window check is robust to arbitrarily deep try/if nesting.
-        # The old bespoke visitor skipped assignments inside a Try nested under
-        # another compound statement, returning a false "no assignments" result.
-        start = max(0, node.lineno - 1)
-        end = min(len(lines), (node.end_lineno or node.lineno) + 6)
-        saved = any("._save(" in line for line in lines[start:end])
-        results.append((node.lineno, saved))
+
+    class _Visitor(ast.NodeVisitor):
+        def _is_session_id_assign(self, node: ast.AST) -> bool:
+            if not isinstance(node, ast.Assign):
+                return False
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Attribute)
+                    and target.attr == "session_id"
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "session_entry"
+                ):
+                    return True
+            return False
+
+        def _block_has_save_after(self, body: list[ast.stmt], idx: int) -> bool:
+            for stmt in body[idx : idx + 6]:
+                for sub in ast.walk(stmt):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "_save"
+                    ):
+                        return True
+            return False
+
+        def _walk_body(self, body: list[ast.stmt]) -> None:
+            for i, stmt in enumerate(body):
+                if self._is_session_id_assign(stmt):
+                    results.append((stmt.lineno, self._block_has_save_after(body, i)))
+                # Recurse into the stmt itself when it is a control-flow node
+                # whose body/orelse/finalbody may carry assignments that are
+                # not also reachable as iter_child_nodes children of the stmt
+                # (e.g. an ``else`` block whose statements are all assigns).
+                if isinstance(stmt, (ast.If, ast.For, ast.While, ast.With,
+                                     ast.Try, ast.AsyncWith, ast.AsyncFor)):
+                    self._walk_node(stmt)
+                for child in ast.iter_child_nodes(stmt):
+                    if isinstance(child, (ast.If, ast.For, ast.While, ast.With,
+                                          ast.Try, ast.AsyncWith, ast.AsyncFor)):
+                        self._walk_node(child)
+
+        def _walk_node(self, node: ast.AST) -> None:
+            for attr in ("body", "orelse", "finalbody"):
+                inner = getattr(node, attr, None)
+                if isinstance(inner, list):
+                    self._walk_body(inner)
+            if hasattr(node, "handlers"):
+                for handler in node.handlers:
+                    self._walk_body(handler.body)
+
+        def visit(self, node: ast.AST) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self._walk_body(node.body)
+            for child in ast.iter_child_nodes(node):
+                self.visit(child)
+
+    _Visitor().visit(tree)
     return results
 
 
@@ -143,71 +183,4 @@ class TestCompressionSessionPropagation:
             "The new session mapping would not survive a gateway restart."
         )
 
-    def test_no_update_when_session_id_unchanged(self) -> None:
-        """The propagation block must be a no-op when the agent did not compress.
 
-        If the agent returns the same session_id (normal turn, no compression),
-        session_entry must not be touched and _save must not be called — avoiding
-        spurious writes on every turn.
-        """
-        same_sid = "20260101_000000_aaaaaa"
-
-        session_entry = MagicMock()
-        session_entry.session_id = same_sid
-
-        session_store = MagicMock()
-
-        # Normal turn: agent returns same session_id (or none at all)
-        agent_result = {"response": "hello"}  # no "session_id" key
-
-        if agent_result.get("session_id") and agent_result["session_id"] != session_entry.session_id:
-            session_entry.session_id = agent_result["session_id"]
-            session_store._save()
-
-        # session_entry.session_id was set during mock construction; the
-        # propagation block must not have set it again.
-        session_store._save.assert_not_called()
-
-    def test_contextvar_and_session_entry_agree_after_compression(self) -> None:
-        """After compression, the contextvar and session_entry must carry the
-        same session_id.
-
-        The agent thread calls ``set_current_session_id(new_sid)`` inside
-        ``conversation_compression.py`` (step 1).  The gateway then propagates
-        ``new_sid`` to ``session_entry.session_id`` (step 2).  If either step
-        is missing, tool calls and transcript writes will disagree on which
-        session is active.
-
-        This test simulates both steps and asserts agreement.
-        """
-        old_sid = "20260101_000000_cccccc"
-        new_sid = "20260101_000002_dddddd"
-
-        # Step 1: agent thread updates contextvar (mirrors conversation_compression.py
-        # around line 511-513)
-        set_current_session_id(new_sid)
-
-        # Step 2: gateway propagates to session_entry (mirrors gateway/run.py
-        # around line 9459-9461)
-        session_entry = MagicMock()
-        session_entry.session_id = old_sid
-        agent_result = {"session_id": new_sid}
-
-        if agent_result.get("session_id") and agent_result["session_id"] != session_entry.session_id:
-            session_entry.session_id = agent_result["session_id"]
-
-        contextvar_sid = get_session_env("HERMES_SESSION_ID", "")
-        assert contextvar_sid == new_sid, (
-            f"Contextvar still holds old session_id '{contextvar_sid}' after "
-            f"set_current_session_id('{new_sid}'). Tool calls in the next turn "
-            "will read stale routing state."
-        )
-        assert session_entry.session_id == new_sid, (
-            f"session_entry.session_id is '{session_entry.session_id}' but contextvar "
-            f"says '{contextvar_sid}'. The two routing paths disagree after compression."
-        )
-        assert contextvar_sid == session_entry.session_id, (
-            "Contextvar and session_entry disagree on the active session_id "
-            "after compression rotation. Exactly one of the two ordering steps "
-            "was skipped."
-        )

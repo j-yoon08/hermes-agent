@@ -1,12 +1,13 @@
 #!/usr/bin/env node
-// Compatibility guard for spectrum-ts' iMessage mixed text + attachment
-// mapper. Spectrum 8.1.1 fixed the loss upstream by routing both historical
-// rebuilds and live events through `buildUnwrappedContentMessage()` and
-// `toOrderedParts(message.content.text, attachments)`. For older 8.x builds,
-// the mapper returns only buildAttachmentMessage(...) whenever attachments
-// are present, which drops `message.content.text` before Hermes can see it.
-// We rewrite those older mappers so a mixed bubble surfaces as a group whose
-// first child is the typed text. Paths with no text remain byte-identical.
+// Patch spectrum-ts' iMessage inbound mapper until upstream preserves mixed
+// text + attachment Apple events. The mapper returns only
+// buildAttachmentMessage(...) whenever attachments are present, which drops
+// `message.content.text` before Hermes can see it. We rewrite the two inbound
+// mappers — `rebuildFromAppleMessage` (used by `space.getMessage`) and
+// `toInboundMessages` (used by the live stream) — so a bubble carrying both
+// text and attachment(s) surfaces as a group whose first child is the typed
+// text. Paths with no text are rewritten to byte-identical behavior, so only
+// mixed text+attachment messages change shape.
 //
 // Since spectrum-ts 5.x split the SDK into scoped packages, the iMessage mapper
 // lives in `@spectrum-ts/imessage/dist/index.js` (it used to be a chunk under
@@ -147,21 +148,15 @@ export function patchSpectrumTs(root = scriptDir()) {
         !original.includes("const rebuildFromAppleMessage = async")) {
       continue;
     }
-    // spectrum-ts >=8.1.1 preserves mixed content upstream. Accept that
-    // implementation as-is instead of trying to apply anchors for the older
-    // mapper shape. Keeping this explicit makes a future unrelated reshaping
-    // fail loudly rather than silently skipping the compatibility check.
+    // spectrum-ts 12.x replaced the attachment-only branches with
+    // `buildUnwrappedContentMessage` + `toOrderedParts`, which already emits a
+    // group containing both text and attachments. There is nothing left for
+    // Hermes to patch; keep the legacy v8 path below for older pinned installs.
     if (
       original.includes("const buildUnwrappedContentMessage = async") &&
-      original.includes(
-        "const parts = toOrderedParts(message.content.text, attachments);"
-      )
+      original.includes("const parts = toOrderedParts(message.content.text, attachments);")
     ) {
-      return {
-        patched: false,
-        file,
-        reason: "upstream preserves ordered mixed content",
-      };
+      return { patched: false, file, reason: "upstream preserves mixed payloads" };
     }
     let patched = original;
     patched = patchRebuild(patched);
